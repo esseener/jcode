@@ -315,6 +315,8 @@ opt-level = 0
 # Full LTO release for stable/distribution builds
 [profile.release-lto]
 inherits = "release"
+opt-level = 3
+strip = "symbols"
 lto = "thin"
 codegen-units = 16
 incremental = false

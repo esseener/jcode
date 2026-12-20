@@ -383,12 +383,50 @@ pub(super) fn parse_clock_time_to_duration(time_str: &str) -> Option<Duration> {
     }
 }
 
+/// Compact KV-cache segment for the turn footer, e.g.
+/// `cache 90% (r:9k w:400)`, `cache r:12k`, or `cache w:400`.
+///
+/// Returns `None` when neither reads nor writes were reported
+/// (both `None` or `Some(0)`), so providers without cache accounting
+/// do not grow a footer segment.
+///
+/// Hit-rate formula: `hit_pct = read / (input + read)`, clamped to
+/// 100%, using integer arithmetic (`read * 100 / denominator` in
+/// `u128` to avoid overflow). Providers report `input_tokens`
+/// differently: split-accounting providers (Anthropic) report `input`
+/// as the uncached remainder alongside separate read/write counts, so
+/// `input + read` reconstructs the served prompt; subset-accounting
+/// providers (OpenAI-style) already count cached tokens inside
+/// `input`, so the same denominator is a conservative
+/// underestimate. Either way the result never exceeds 100% and,
+/// because a percentage is only emitted when `input > 0`, never
+/// divides by zero. When `input == 0` the read count alone is
+/// shown without a percentage rather than claiming a trivial 100%.
 pub(super) fn format_cache_footer(
+    input_tokens: u64,
     read_tokens: Option<u64>,
     write_tokens: Option<u64>,
 ) -> Option<String> {
-    let _ = (read_tokens, write_tokens);
-    None
+    let read = read_tokens.unwrap_or(0);
+    let write = write_tokens.unwrap_or(0);
+    if read == 0 && write == 0 {
+        return None;
+    }
+    let mut parts: Vec<String> = Vec::with_capacity(2);
+    if read > 0 {
+        parts.push(format!("r:{}", format_tokens(read)));
+    }
+    if write > 0 {
+        parts.push(format!("w:{}", format_tokens(write)));
+    }
+    let detail = parts.join(" ");
+    if read > 0 && input_tokens > 0 {
+        let denominator = input_tokens.saturating_add(read);
+        let hit_pct = ((read as u128 * 100) / denominator as u128).min(100);
+        Some(format!("cache {hit_pct}% ({detail})"))
+    } else {
+        Some(format!("cache {detail}"))
+    }
 }
 
 /// Format token count for display (e.g., 63000 -> "63K")
@@ -1665,5 +1703,55 @@ mod git_stamp_tests {
         std::fs::write(git.join("refs/heads/main"), "bb\n").unwrap();
         assert_ne!(super::git_stamp(dir.path()).unwrap(), before);
         assert!(super::git_stamp(&dir.path().join("missing")).is_none());
+    }
+}
+
+#[cfg(test)]
+mod cache_footer_tests {
+    use super::format_cache_footer;
+
+    #[test]
+    fn format_cache_footer_hit_rate_with_read_only() {
+        // read / (input + read) = 9000 / (1000 + 9000) = 90%.
+        assert_eq!(
+            format_cache_footer(1_000, Some(9_000), None).as_deref(),
+            Some("cache 90% (r:9k)")
+        );
+    }
+
+    #[test]
+    fn format_cache_footer_read_without_input_shows_count_only() {
+        assert_eq!(
+            format_cache_footer(0, Some(12_000), None).as_deref(),
+            Some("cache r:12k")
+        );
+    }
+
+    #[test]
+    fn format_cache_footer_write_only() {
+        assert_eq!(
+            format_cache_footer(5_000, None, Some(400)).as_deref(),
+            Some("cache w:400")
+        );
+        assert_eq!(
+            format_cache_footer(5_000, Some(0), Some(400)).as_deref(),
+            Some("cache w:400")
+        );
+    }
+
+    #[test]
+    fn format_cache_footer_read_and_write() {
+        assert_eq!(
+            format_cache_footer(1_000, Some(9_000), Some(400)).as_deref(),
+            Some("cache 90% (r:9k w:400)")
+        );
+    }
+
+    #[test]
+    fn format_cache_footer_none_and_zero_return_none() {
+        assert_eq!(format_cache_footer(1_000, None, None), None);
+        assert_eq!(format_cache_footer(0, Some(0), Some(0)), None);
+        assert_eq!(format_cache_footer(0, None, Some(0)), None);
+        assert_eq!(format_cache_footer(1_000, Some(0), None), None);
     }
 }

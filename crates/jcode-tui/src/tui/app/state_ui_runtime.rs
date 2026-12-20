@@ -122,6 +122,7 @@ impl App {
             ));
         }
         if let Some(cache) = format_cache_footer(
+            self.streaming.streaming_input_tokens,
             self.streaming.streaming_cache_read_tokens,
             self.streaming.streaming_cache_creation_tokens,
         ) {

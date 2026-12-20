@@ -6,5 +6,11 @@
 # and every subsequent commit warns "LF will be replaced by CRLF".
 #
 # `text=auto` keeps binary files untouched and lets git detect them, so this is
-# safe to apply repository-wide.
-* text=auto
+# safe to apply repository-wide. `eol=lf` pins text files to LF on checkout
+# regardless of `core.autocrlf`, except Windows script/installer files below,
+# which must stay CRLF for their interpreters.
+* text=auto eol=lf
+*.ps1 text eol=crlf
+*.bat text eol=crlf
+*.cmd text eol=crlf
+*.iss text eol=crlf

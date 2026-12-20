@@ -40,6 +40,12 @@ pub struct Listener {
 impl Listener {
     pub fn bind(path: &Path) -> io::Result<Self> {
         let pipe_name = path_to_pipe_name(path);
+        // Intentionally do not call `ServerOptions::max_instances(...)`:
+        // tokio defaults to `PIPE_UNLIMITED_INSTANCES` (255), and narrowing
+        // it would make a readiness probe holding one instance block real
+        // clients with `ERROR_PIPE_BUSY` for longer. Keeping the default
+        // preserves the existing instance budget in both the primary and
+        // the `ERROR_ACCESS_DENIED` fallback creation below.
         match ServerOptions::new()
             .first_pipe_instance(true)
             .create(&pipe_name)
@@ -70,6 +76,12 @@ impl Listener {
     pub async fn accept(&mut self) -> io::Result<(Stream, PipeAddr)> {
         self.current_server.connect().await?;
 
+        // Publish the replacement instance before returning the connected
+        // stream. The `mem::replace` swap is synchronous, so by the time
+        // the caller handles this connection a fresh server instance is
+        // already waiting and the next client cannot race an
+        // `ERROR_PIPE_BUSY` gap. The replacement also keeps the tokio
+        // default `max_instances` (255) for the same reason as `bind`.
         let connected = std::mem::replace(
             &mut self.current_server,
             ServerOptions::new().create(&self.pipe_name)?,
@@ -91,7 +103,32 @@ pub enum Stream {
 
 impl Stream {
     pub async fn connect(path: impl AsRef<Path>) -> io::Result<Self> {
+        Self::connect_with_busy_timeout(path, SYNC_CONNECT_BUSY_TIMEOUT).await
+    }
+
+    /// Async `connect` with a bounded `ERROR_PIPE_BUSY` retry, mirroring
+    /// `SyncStream::connect_with_busy_timeout`: 5ms sleep doubling to a
+    /// 50ms cap (`SYNC_CONNECT_BUSY_*` constants shared below), total wait
+    /// capped at `busy_timeout`, sleeping via `tokio::time::sleep` so the
+    /// runtime is never blocked. Previously this looped forever on
+    /// `ERROR_PIPE_BUSY`, so a probe-occupied pipe could hang a client
+    /// indefinitely.
+    ///
+    /// On timeout the error kind is `ConnectionRefused` rather than the
+    /// raw `ERROR_PIPE_BUSY` OS error `SyncStream` preserves: upstream
+    /// callers key on the kind, e.g. `connect_socket` in
+    /// `jcode-app-core::server::socket` matches
+    /// `err.kind() == ErrorKind::ConnectionRefused` to report a refused
+    /// socket, and communicate-transport treats that kind as
+    /// "server unavailable". A busy pipe that stayed busy for the whole
+    /// budget is exactly a refused connection from the caller's view.
+    pub async fn connect_with_busy_timeout(
+        path: impl AsRef<Path>,
+        busy_timeout: Duration,
+    ) -> io::Result<Self> {
         let pipe_name = path_to_pipe_name(path.as_ref());
+        let started = Instant::now();
+        let mut delay = SYNC_CONNECT_BUSY_INITIAL_SLEEP;
         loop {
             match ClientOptions::new().open(&pipe_name) {
                 Ok(client) => return Ok(Stream::Client(client)),
@@ -99,7 +136,24 @@ impl Stream {
                     if e.raw_os_error()
                         == Some(windows_sys::Win32::Foundation::ERROR_PIPE_BUSY as i32) =>
                 {
-                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    let Some(remaining) = busy_timeout.checked_sub(started.elapsed()) else {
+                        return Err(io::Error::new(
+                            io::ErrorKind::ConnectionRefused,
+                            format!(
+                                "named pipe {pipe_name} still busy (ERROR_PIPE_BUSY) after {busy_timeout:?}"
+                            ),
+                        ));
+                    };
+                    if remaining.is_zero() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::ConnectionRefused,
+                            format!(
+                                "named pipe {pipe_name} still busy (ERROR_PIPE_BUSY) after {busy_timeout:?}"
+                            ),
+                        ));
+                    }
+                    tokio::time::sleep(delay.min(remaining)).await;
+                    delay = (delay * 2).min(SYNC_CONNECT_BUSY_MAX_SLEEP);
                 }
                 Err(e) => return Err(e),
             }
@@ -859,6 +913,45 @@ mod tests {
                 error.raw_os_error(),
                 Some(windows_sys::Win32::Foundation::ERROR_PIPE_BUSY as i32),
                 "timed-out retry must surface the last ERROR_PIPE_BUSY"
+            ),
+        }
+    }
+
+    /// Async counterpart of `sync_connect_respects_busy_timeout_...`: the
+    /// async client must stop retrying `ERROR_PIPE_BUSY` once its budget
+    /// expires (previously it looped forever) and surface the error kind
+    /// upstream callers key on (`ConnectionRefused`, see
+    /// `Stream::connect_with_busy_timeout`).
+    #[tokio::test]
+    async fn async_connect_respects_busy_timeout_when_server_never_accepts() {
+        let path = std::env::temp_dir().join(format!(
+            "jcode-async-busy-timeout-{}-{}.sock",
+            std::process::id(),
+            BUSY_PIPE_TEST_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _listener = Listener::bind(&path).expect("bind named pipe");
+        assert!(
+            is_socket_path(&path),
+            "probe must consume the single waiting instance"
+        );
+
+        let started = std::time::Instant::now();
+        let result = Stream::connect_with_busy_timeout(
+            &path,
+            std::time::Duration::from_millis(60),
+        )
+        .await;
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(1),
+            "async busy retry must respect its timeout promptly, took {elapsed:?}"
+        );
+        match result {
+            Ok(_) => panic!("connect must fail when the server never accepts"),
+            Err(error) => assert_eq!(
+                error.kind(),
+                io::ErrorKind::ConnectionRefused,
+                "timed-out async retry must surface ConnectionRefused, got {error:?}"
             ),
         }
     }
