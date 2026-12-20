@@ -454,11 +454,16 @@ impl Default for CompactionConfig {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "kebab-case")]
 pub enum NamedProviderType {
-    #[serde(alias = "openai-compatible", alias = "openai_compatible")]
+    #[serde(
+        rename = "openai-compatible",
+        alias = "open-ai-compatible",
+        alias = "openai_compatible"
+    )]
     #[default]
     OpenAiCompatible,
-    #[serde(alias = "anthropic-compatible", alias = "anthropic_compatible")]
+    #[serde(rename = "anthropic-compatible", alias = "anthropic_compatible")]
     AnthropicCompatible,
+    #[serde(rename = "openrouter", alias = "open-router")]
     OpenRouter,
 }
 
@@ -931,6 +936,19 @@ impl Default for HooksConfig {
     }
 }
 
+/// Normalize a reasoning effort level (`"none"`, `"minimal"`, `"low"`,
+/// `"medium"`, `"high"`, `"xhigh"`, `"max"`), matching case-insensitively
+/// after trimming. Empty or invalid values, and `None`, yield `None`.
+pub fn normalize_reasoning_effort_level(value: Option<&str>) -> Option<&'static str> {
+    let value = value?.trim();
+    if value.is_empty() {
+        return None;
+    }
+    ["none", "minimal", "low", "medium", "high", "xhigh", "max"]
+        .into_iter()
+        .find(|level| level.eq_ignore_ascii_case(value))
+}
+
 /// Automatic end-of-turn code review configuration.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default)]
@@ -939,6 +957,17 @@ pub struct AutoReviewConfig {
     pub enabled: bool,
     /// Optional model override for autoreview reviewer sessions.
     pub model: Option<String>,
+    /// Optional reasoning effort override for reviewer/judge sessions
+    /// (`"none"`, `"minimal"`, `"low"`, `"medium"`, `"high"`, `"xhigh"`, `"max"`).
+    /// Unset falls back to the subagent/session default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+}
+
+impl AutoReviewConfig {
+    pub fn normalized_effort(&self) -> Option<&'static str> {
+        normalize_reasoning_effort_level(self.effort.as_deref())
+    }
 }
 
 /// Automatic end-of-turn execution judging configuration.
@@ -949,6 +978,17 @@ pub struct AutoJudgeConfig {
     pub enabled: bool,
     /// Optional model override for autojudge sessions.
     pub model: Option<String>,
+    /// Optional reasoning effort override for reviewer/judge sessions
+    /// (`"none"`, `"minimal"`, `"low"`, `"medium"`, `"high"`, `"xhigh"`, `"max"`).
+    /// Unset falls back to the subagent/session default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+}
+
+impl AutoJudgeConfig {
+    pub fn normalized_effort(&self) -> Option<&'static str> {
+        normalize_reasoning_effort_level(self.effort.as_deref())
+    }
 }
 
 /// Keybinding configuration
@@ -1147,6 +1187,10 @@ pub struct FeatureConfig {
     /// expiry, harness prefix changes). First fills and missing telemetry are not
     /// misses. Unexplained harness changes warn, others inform (default: true).
     pub kv_cache_miss_notices: bool,
+    /// Append a static system-prompt instruction that keeps all visible output
+    /// in Simplified Chinese (KV-cache friendly; skipped for English locale).
+    /// Set to false to let the model reply in its natural default language.
+    pub always_reply_zh: bool,
     /// Update channel: "stable" (default), "preview" (v1 previews), or "main" (latest commits).
     pub update_channel: UpdateChannel,
     /// Run sessions on the serverless runtime. `None` = never chose (off).
@@ -1167,6 +1211,7 @@ impl Default for FeatureConfig {
             message_timestamps: true,
             persist_memory_injections: false,
             kv_cache_miss_notices: true,
+            always_reply_zh: true,
             update_channel: UpdateChannel::default(),
             serverless: None,
         }

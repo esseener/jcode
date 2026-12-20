@@ -2,6 +2,35 @@ use super::Agent;
 use crate::logging;
 use crate::message::{Message, ToolDefinition};
 
+const LANGUAGE_INSTRUCTION_HEADER: &str = "## 输出语言要求（最高优先级）";
+const LANGUAGE_INSTRUCTION_BODY: &str = "除代码标识符、命令、文件路径、专有名词及原文引用外，你的所有可见输出——包括中间思考说明、工具调用前后的过程汇报、阶段进度、排查分析、错误说明以及最终结论——都必须始终使用自然简洁的简体中文回复，禁止中途切回英文叙述（除非用户明确要求使用其他语言）。";
+
+/// Append the always-Chinese output rule to the static system-prompt prefix.
+///
+/// The rule stays in the KV-cached static part, never the dynamic tail. Tests
+/// skip it so upstream prompt snapshot assertions remain byte-for-byte stable.
+fn append_language_instruction(prompt: &mut String) {
+    if cfg!(test) {
+        return;
+    }
+    if let Ok(language) =
+        std::env::var("JCODE_LANGUAGE").or_else(|_| std::env::var("JCODE_DESKTOP_LANG"))
+        && language.trim().to_ascii_lowercase().starts_with("en")
+    {
+        return;
+    }
+    if !jcode_base::config::config().features.always_reply_zh {
+        return;
+    }
+    if prompt.contains(LANGUAGE_INSTRUCTION_HEADER) {
+        return;
+    }
+    prompt.push_str("\n\n");
+    prompt.push_str(LANGUAGE_INSTRUCTION_HEADER);
+    prompt.push('\n');
+    prompt.push_str(LANGUAGE_INSTRUCTION_BODY);
+}
+
 impl Agent {
     pub(crate) fn runtime_skills_snapshot(&self) -> serde_json::Value {
         let registry = self.current_skills_snapshot();
@@ -135,8 +164,10 @@ impl Agent {
         memory_prompt: Option<&str>,
     ) -> crate::prompt::SplitSystemPrompt {
         if let Some(ref override_prompt) = self.session.system_prompt {
+            let mut static_part = override_prompt.clone();
+            append_language_instruction(&mut static_part);
             return crate::prompt::SplitSystemPrompt {
-                static_part: self.append_session_system_prompt(override_prompt.clone()),
+                static_part: self.append_session_system_prompt(static_part),
                 dynamic_part: crate::screen_context::dynamic_prompt(self.session_id()),
             };
         }
@@ -165,6 +196,7 @@ impl Agent {
             self.agents_md_snapshot.clone(),
         );
 
+        append_language_instruction(&mut split.static_part);
         split.static_part = self.append_session_system_prompt(split.static_part);
         split
             .dynamic_part

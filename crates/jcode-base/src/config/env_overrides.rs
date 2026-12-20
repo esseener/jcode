@@ -667,6 +667,14 @@ impl Config {
                 Some(trimmed.to_string())
             };
         }
+        if let Ok(v) = jcode_env::var("JCODE_AUTOREVIEW_EFFORT") {
+            let trimmed = v.trim();
+            self.autoreview.effort = if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            };
+        }
 
         // Autojudge
         if let Ok(v) = jcode_env::var("JCODE_AUTOJUDGE_ENABLED") {
@@ -677,6 +685,14 @@ impl Config {
         if let Ok(v) = jcode_env::var("JCODE_AUTOJUDGE_MODEL") {
             let trimmed = v.trim();
             self.autojudge.model = if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            };
+        }
+        if let Ok(v) = jcode_env::var("JCODE_AUTOJUDGE_EFFORT") {
+            let trimmed = v.trim();
+            self.autojudge.effort = if trimmed.is_empty() {
                 None
             } else {
                 Some(trimmed.to_string())

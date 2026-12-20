@@ -329,3 +329,48 @@ fn swarm_root_effort_env_overrides_and_shared_resolution() {
     assert_eq!(cfg.agents.swarm_root_effort, None);
     restore_env_var(key, previous);
 }
+
+#[test]
+fn autoreview_and_autojudge_effort_roundtrip_and_normalize() {
+    let defaults = Config::default();
+    assert_eq!(defaults.autoreview.effort, None);
+    assert_eq!(defaults.autojudge.effort, None);
+    assert_eq!(defaults.autoreview.normalized_effort(), None);
+    assert_eq!(defaults.autojudge.normalized_effort(), None);
+
+    let cfg: Config = toml::from_str(
+        "[autoreview]\neffort = \" High \"\n[autojudge]\neffort = \"XHIGH\"\n",
+    )
+    .expect("autoreview/autojudge effort should parse");
+    assert_eq!(cfg.autoreview.effort.as_deref(), Some(" High "));
+    assert_eq!(cfg.autojudge.effort.as_deref(), Some("XHIGH"));
+    assert_eq!(cfg.autoreview.normalized_effort(), Some("high"));
+    assert_eq!(cfg.autojudge.normalized_effort(), Some("xhigh"));
+
+    let serialized = toml::to_string(&cfg).expect("config should serialize");
+    let round_trip: Config =
+        toml::from_str(&serialized).expect("serialized config should parse");
+    assert_eq!(round_trip.autoreview.effort, cfg.autoreview.effort);
+    assert_eq!(round_trip.autojudge.effort, cfg.autojudge.effort);
+    assert_eq!(round_trip.autoreview.normalized_effort(), Some("high"));
+    assert_eq!(round_trip.autojudge.normalized_effort(), Some("xhigh"));
+
+    for level in ["none", "minimal", "low", "medium", "high", "xhigh", "max"] {
+        let cfg: Config = toml::from_str(&format!(
+            "[autoreview]\neffort = '{level}'\n[autojudge]\neffort = '{}'\n",
+            level.to_ascii_uppercase()
+        ))
+        .expect("valid effort level should parse");
+        assert_eq!(cfg.autoreview.normalized_effort(), Some(level));
+        assert_eq!(cfg.autojudge.normalized_effort(), Some(level));
+    }
+
+    for invalid in ["", " ", "turbo", "swarm-deep"] {
+        let cfg: Config = toml::from_str(&format!(
+            "[autoreview]\neffort = {invalid:?}\n[autojudge]\neffort = {invalid:?}\n"
+        ))
+        .expect("invalid effort values should still parse as raw strings");
+        assert_eq!(cfg.autoreview.normalized_effort(), None, "{invalid:?}");
+        assert_eq!(cfg.autojudge.normalized_effort(), None, "{invalid:?}");
+    }
+}

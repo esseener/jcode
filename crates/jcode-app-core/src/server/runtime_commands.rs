@@ -67,11 +67,16 @@ pub(super) async fn execute(
                     .session_for_split()
                     .effective_agent_model(role, global)
             });
+            let effort = match command {
+                RuntimeCommand::Review => config.autoreview.normalized_effort(),
+                RuntimeCommand::Judge => config.autojudge.normalized_effort(),
+                _ => None,
+            };
             let output = agent
                 .registry()
                 .execute(
                     "swarm",
-                    json!({"action": "spawn", "label": label, "prompt": prompt, "model": model}),
+                    json!({"action": "spawn", "label": label, "prompt": prompt, "model": model, "effort": effort}),
                     crate::tool::ToolContext {
                         session_id: agent.session_id().into(),
                         message_id: crate::id::new_id("msg"),
@@ -87,7 +92,7 @@ pub(super) async fn execute(
                 .metadata
                 .ok_or_else(|| anyhow::anyhow!("Spawn returned no structured session metadata"))?;
             return Ok((
-                json!({"spawned_session_id": metadata["session_id"], "role": role, "model": model}),
+                json!({"spawned_session_id": metadata["session_id"], "role": role, "model": model, "effort": effort}),
                 output.output,
             ));
         }

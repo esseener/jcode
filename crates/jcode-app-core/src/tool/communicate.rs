@@ -55,6 +55,26 @@ fn prepare_spawn_lane(
     Ok((lane_id, count))
 }
 
+/// Trusted spawn effort: only trusted `Direct` callers (e.g. `/review` and
+/// `/judge` runtime commands) may set worker effort. Model-driven calls run
+/// in `AgentTurn` mode and always get `None`, so an agent cannot override
+/// worker effort via the `swarm` tool. Intentionally mirrors
+/// `jcode_config_types::normalize_reasoning_effort_level`: trimmed,
+/// case-insensitive match against the canonical levels.
+fn direct_spawn_effort(ctx: &ToolContext, requested: Option<&str>) -> Option<String> {
+    if ctx.execution_mode != crate::tool::ToolExecutionMode::Direct {
+        return None;
+    }
+    let requested = requested?.trim();
+    if requested.is_empty() {
+        return None;
+    }
+    ["none", "minimal", "low", "medium", "high", "xhigh", "max"]
+        .into_iter()
+        .find(|level| level.eq_ignore_ascii_case(requested))
+        .map(str::to_string)
+}
+
 fn fresh_spawn_request_nonce(ctx: &ToolContext) -> String {
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -600,6 +620,11 @@ struct CommunicateInput {
     /// Optional model override, authorized by the user's opt-in and exact allowlist.
     #[serde(default)]
     model: Option<String>,
+    /// Optional reasoning effort override. Trusted `Direct`-mode callers only
+    /// (see `direct_spawn_effort`); deliberately not advertised in
+    /// `parameters_schema`, so model-driven `AgentTurn` calls cannot set it.
+    #[serde(default)]
+    effort: Option<String>,
     /// Short human-readable label for a spawned agent shown in swarm UI.
     /// Required and nonblank for the explicit `spawn` action.
     #[serde(default)]
@@ -1265,9 +1290,10 @@ impl Tool for CommunicateTool {
                     request_nonce: None,
                     spawn_mode: params.spawn_mode.clone(),
                     model: params.model.clone(),
-                    // Worker effort is not agent-controlled: the server applies
-                    // `agents.swarm_effort` (default "low").
-                    effort: None,
+                    // Worker effort is not agent-controlled: only trusted
+                    // `Direct`-mode callers may set it; `AgentTurn` calls
+                    // get `None` and the server applies `agents.swarm_effort`.
+                    effort: direct_spawn_effort(&ctx, params.effort.as_deref()),
                     label: Some(label),
                     lane_id: Some(lane_id.clone()),
                 };
@@ -1817,3 +1843,43 @@ impl Tool for CommunicateTool {
 #[cfg(test)]
 #[path = "communicate_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod direct_spawn_effort_tests {
+    use super::direct_spawn_effort;
+    use crate::tool::{ToolContext, ToolExecutionMode};
+
+    fn ctx(execution_mode: ToolExecutionMode) -> ToolContext {
+        ToolContext {
+            session_id: "session-1".to_string(),
+            message_id: "msg-1".to_string(),
+            tool_call_id: "call-1".to_string(),
+            working_dir: None,
+            stdin_request_tx: None,
+            graceful_shutdown_signal: None,
+            execution_mode,
+        }
+    }
+
+    #[test]
+    fn direct_spawn_effort_only_applies_in_direct_mode() {
+        let direct = ctx(ToolExecutionMode::Direct);
+        assert_eq!(
+            direct_spawn_effort(&direct, Some(" High ")),
+            Some("high".to_string())
+        );
+        assert_eq!(
+            direct_spawn_effort(&direct, Some("xhigh")),
+            Some("xhigh".to_string())
+        );
+        assert_eq!(direct_spawn_effort(&direct, Some("")), None);
+        assert_eq!(direct_spawn_effort(&direct, Some("  ")), None);
+        assert_eq!(direct_spawn_effort(&direct, Some("turbo")), None);
+        assert_eq!(direct_spawn_effort(&direct, None), None);
+
+        let agent_turn = ctx(ToolExecutionMode::AgentTurn);
+        assert_eq!(direct_spawn_effort(&agent_turn, Some("high")), None);
+        assert_eq!(direct_spawn_effort(&agent_turn, Some("xhigh")), None);
+        assert_eq!(direct_spawn_effort(&agent_turn, None), None);
+    }
+}
