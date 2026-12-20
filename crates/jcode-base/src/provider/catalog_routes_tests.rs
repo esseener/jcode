@@ -584,3 +584,40 @@ fn openrouter_alternative_routes_skip_models_absent_from_catalog() {
         "catalog-listed model keeps its OpenRouter fallback route"
     );
 }
+
+#[test]
+fn hidden_providers_filters_builtin_aliases_without_hiding_compatible_profiles() {
+    let route = |provider: &str, api_method: &str| ModelRoute {
+        model: "test-model".to_string(),
+        provider: provider.to_string(),
+        api_method: api_method.to_string(),
+        available: true,
+        detail: String::new(),
+        usage: None,
+        cheapness: None,
+    };
+
+    let antigravity = route("Antigravity", "acp");
+    let gemini = route("Gemini", "code-assist-oauth");
+    let openai_oauth = route("OpenAI", "openai-oauth");
+    let openai_api = route("OpenAI", "openai-api-key");
+    let magpie = route("magpie", "openai-compatible:magpie");
+
+    let hidden = vec![
+        "antigravity".to_string(),
+        "gemini".to_string(),
+        "openai".to_string(),
+    ];
+    assert!(route_matches_hidden_provider(&antigravity, &hidden));
+    assert!(route_matches_hidden_provider(&gemini, &hidden));
+    assert!(route_matches_hidden_provider(&openai_oauth, &hidden));
+    assert!(route_matches_hidden_provider(&openai_api, &hidden));
+    assert!(
+        !route_matches_hidden_provider(&magpie, &hidden),
+        "hiding openai must not hide openai-compatible:* routes"
+    );
+
+    let custom_hidden = vec![" MAGPIE ".to_string()];
+    assert!(route_matches_hidden_provider(&magpie, &custom_hidden));
+    assert!(!route_matches_hidden_provider(&openai_oauth, &custom_hidden));
+}

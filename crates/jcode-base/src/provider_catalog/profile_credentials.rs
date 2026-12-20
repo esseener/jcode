@@ -52,7 +52,14 @@ pub fn openai_compatible_profile_is_configured(profile: OpenAiCompatibleProfile)
     // env vars set by `apply_named_provider_profile_env`, not the built-in
     // `openai-compatible.env`. Honor those first so auth-test does not report a
     // false `not_configured` for a correctly-configured named profile (#402).
-    if let Some(configured) = active_named_provider_profile_is_configured() {
+    //
+    // Only the generic fallback slot (`openai-compatible`) owns those runtime
+    // env vars. Named built-in profiles (`conifer`, `deepseek`, `groq`, ...)
+    // each have their own credentials and must never inherit the active named
+    // profile's state, or every unconfigured built-in profile floods the picker.
+    if profile.id == OPENAI_COMPAT_PROFILE.id
+        && let Some(configured) = active_named_provider_profile_is_configured()
+    {
         return configured;
     }
 

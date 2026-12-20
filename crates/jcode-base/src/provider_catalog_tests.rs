@@ -618,6 +618,42 @@ fn named_provider_config_accepts_openai_compatible_spelling() {
 }
 
 #[test]
+fn active_named_provider_profile_does_not_mark_builtin_profiles_configured() {
+    let _lock = crate::storage::lock_test_env();
+    let _guard = EnvGuard::save(&[
+        "JCODE_HOME",
+        "JCODE_NAMED_PROVIDER_PROFILE",
+        "JCODE_OPENROUTER_API_KEY_NAME",
+        "JCODE_OPENROUTER_ENV_FILE",
+        "JCODE_OPENROUTER_ALLOW_NO_AUTH",
+        "JCODE_OPENAI_COMPAT_API_BASE",
+        "JCODE_OPENAI_COMPAT_API_KEY_NAME",
+        "JCODE_OPENAI_COMPAT_ENV_FILE",
+        "JCODE_OPENAI_COMPAT_LOCAL_ENABLED",
+        "TEST_MAGPIE_KEY",
+    ]);
+    let temp = tempfile::tempdir().expect("tempdir");
+    crate::env::set_var("JCODE_HOME", temp.path());
+    crate::env::set_var("JCODE_NAMED_PROVIDER_PROFILE", "magpie");
+    crate::env::set_var("JCODE_OPENROUTER_API_KEY_NAME", "TEST_MAGPIE_KEY");
+    crate::env::remove_var("JCODE_OPENROUTER_ENV_FILE");
+    crate::env::remove_var("JCODE_OPENROUTER_ALLOW_NO_AUTH");
+    crate::env::remove_var("JCODE_OPENAI_COMPAT_API_BASE");
+    crate::env::remove_var("JCODE_OPENAI_COMPAT_API_KEY_NAME");
+    crate::env::remove_var("JCODE_OPENAI_COMPAT_ENV_FILE");
+    crate::env::remove_var("JCODE_OPENAI_COMPAT_LOCAL_ENABLED");
+    crate::env::set_var("TEST_MAGPIE_KEY", "sk-test");
+
+    // The active named profile only configures the generic fallback slot.
+    assert!(openai_compatible_profile_is_configured(OPENAI_COMPAT_PROFILE));
+    // Built-in profiles keep their own credentials and must stay unconfigured.
+    assert!(!openai_compatible_profile_is_configured(CONIFER_PROFILE));
+    assert!(!openai_compatible_profile_is_configured(DEEPSEEK_PROFILE));
+    assert!(!openai_compatible_profile_is_configured(GROQ_PROFILE));
+    assert!(!openai_compatible_profile_is_configured(CEREBRAS_PROFILE));
+}
+
+#[test]
 fn named_anthropic_compatible_profile_maps_endpoint_auth_headers_and_model() {
     let _lock = crate::storage::lock_test_env();
     let _guard = EnvGuard::save(&[

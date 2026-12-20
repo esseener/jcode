@@ -471,3 +471,107 @@ fn test_active_compat_profile_counts_as_configured_openrouter_slot() {
         })
     });
 }
+
+/// Regression: a single upstream model's 429 behind a multi-model gateway
+/// (OpenRouter or a custom `[providers.<name>]` relay such as `magpie`) must
+/// not poison the shared `openrouter` transport slot for other models.
+#[derive(Clone)]
+struct OpenRouter429OnceRelay {
+    attempts: Arc<Mutex<Vec<String>>>,
+    model: Arc<RwLock<String>>,
+}
+
+#[async_trait::async_trait]
+impl Provider for OpenRouter429OnceRelay {
+    async fn complete(
+        &self,
+        _messages: &[Message],
+        _tools: &[ToolDefinition],
+        _system: &str,
+        _resume_session_id: Option<&str>,
+    ) -> Result<EventStream> {
+        let model = self.model.read().unwrap().clone();
+        let attempt = {
+            let mut attempts = self.attempts.lock().unwrap();
+            attempts.push(model.clone());
+            attempts.len()
+        };
+        if attempt == 1 {
+            anyhow::bail!("429 Too Many Requests: model {} is rate limited", model);
+        }
+        let event = crate::message::StreamEvent::TextDelta(format!("served by {model}"));
+        Ok(Box::pin(futures::stream::iter(vec![Ok(event)])))
+    }
+
+    fn name(&self) -> &str {
+        "openrouter"
+    }
+
+    fn model(&self) -> String {
+        self.model.read().unwrap().clone()
+    }
+
+    fn set_model(&self, model: &str) -> Result<()> {
+        let trimmed = model.trim();
+        if trimmed.is_empty() {
+            anyhow::bail!("Model cannot be empty");
+        }
+        *self.model.write().unwrap() = trimmed.to_string();
+        Ok(())
+    }
+
+    fn fork(&self) -> Arc<dyn Provider> {
+        Arc::new(self.clone())
+    }
+}
+
+#[test]
+fn openrouter_model_429_does_not_blacklist_other_models_after_switch() {
+    with_clean_provider_test_env(|| {
+        enter_test_runtime().block_on(async {
+            clear_provider_unavailable_for_account("openrouter");
+            let provider = failover_provider_without_runtimes(ActiveProvider::OpenRouter);
+            let relay = Arc::new(OpenRouter429OnceRelay {
+                attempts: Arc::new(Mutex::new(Vec::new())),
+                model: Arc::new(RwLock::new(
+                    "magpie:opencode-go/deepseek-v4.1-flash-free".to_string(),
+                )),
+            });
+            let runtime: Arc<dyn Provider> = relay.clone();
+            *provider
+                .openrouter
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(runtime);
+
+            let first = provider.complete(&[], &[], "system", None).await;
+            assert!(first.is_err(), "first request should surface the 429");
+            assert_eq!(
+                provider_unavailability_detail_for_account("openrouter"),
+                None,
+                "a single model's 429 must not blacklist the shared openrouter slot"
+            );
+            assert_eq!(
+                relay.attempts.lock().unwrap().as_slice(),
+                &["magpie:opencode-go/deepseek-v4.1-flash-free".to_string()]
+            );
+
+            provider
+                .set_model("openrouter:magpie:omni/gpt-6.1-sol")
+                .expect("switching to another model on the relay should succeed");
+            assert_eq!(provider.active_provider(), ActiveProvider::OpenRouter);
+
+            let _stream = provider
+                .complete(&[], &[], "system", None)
+                .await
+                .expect("the next model must still reach the OpenRouter runtime");
+            assert_eq!(
+                relay.attempts.lock().unwrap().as_slice(),
+                &[
+                    "magpie:opencode-go/deepseek-v4.1-flash-free".to_string(),
+                    "magpie:omni/gpt-6.1-sol".to_string(),
+                ]
+            );
+            clear_provider_unavailable_for_account("openrouter");
+        });
+    });
+}

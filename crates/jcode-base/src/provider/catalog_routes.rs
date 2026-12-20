@@ -165,7 +165,75 @@ pub fn simplified_model_routes_for_picker(
         });
     }
 
-    expand_saved_account_routes(routes)
+    let mut routes = expand_saved_account_routes(routes);
+    retain_visible_provider_routes(&mut routes);
+    routes
+}
+
+/// Drop routes whose provider is listed in `[provider] hidden_providers`.
+pub(super) fn retain_visible_provider_routes(routes: &mut Vec<ModelRoute>) {
+    let hidden = &crate::config::config().provider.hidden_providers;
+    if !hidden.is_empty() {
+        routes.retain(|route| !route_matches_hidden_provider(route, hidden));
+    }
+}
+
+/// Whether a route belongs to one of the `[provider] hidden_providers` entries.
+///
+/// Built-in provider aliases match every transport that provider owns.
+/// `openai` deliberately leaves `openai-compatible:*` routes visible because
+/// those are separate user-configured endpoints, not the OpenAI provider.
+pub(super) fn route_matches_hidden_provider(route: &ModelRoute, hidden: &[String]) -> bool {
+    let provider_lower = route.provider.to_ascii_lowercase();
+    let api_method_lower = route.api_method.to_ascii_lowercase();
+    hidden.iter().any(|raw| {
+        let entry = raw.trim().to_ascii_lowercase();
+        if entry.is_empty() {
+            return false;
+        }
+        match entry.as_str() {
+            "openai" => {
+                route.provider.eq_ignore_ascii_case("openai")
+                    || api_method_lower.starts_with("openai-oauth")
+                    || api_method_lower.starts_with("openai-api")
+                    || api_method_lower == "openai"
+            }
+            "anthropic" | "claude" => {
+                route.provider.eq_ignore_ascii_case("anthropic")
+                    || api_method_lower.starts_with("claude-")
+                    || api_method_lower == "anthropic"
+            }
+            "gemini" => {
+                route.provider.eq_ignore_ascii_case("gemini")
+                    || api_method_lower == "code-assist-oauth"
+                    || api_method_lower == "gemini"
+            }
+            "antigravity" => {
+                route.provider.eq_ignore_ascii_case("antigravity")
+                    || api_method_lower == "acp"
+                    || api_method_lower.starts_with("antigravity")
+            }
+            "copilot" | "github-copilot" => {
+                provider_lower.contains("copilot") || api_method_lower == "copilot"
+            }
+            "cursor" => {
+                route.provider.eq_ignore_ascii_case("cursor") || api_method_lower == "cursor"
+            }
+            "bedrock" | "aws-bedrock" => {
+                provider_lower.contains("bedrock") || api_method_lower == "bedrock"
+            }
+            "openrouter" => api_method_lower == "openrouter",
+            "grok" | "grok-build" | "grok_build" => {
+                route.provider.eq_ignore_ascii_case("grok build")
+                    || api_method_lower == "grok-build-acp"
+            }
+            _ => {
+                route.provider.eq_ignore_ascii_case(&entry)
+                    || api_method_lower == entry
+                    || api_method_lower == format!("openai-compatible:{entry}")
+            }
+        }
+    })
 }
 
 /// Replace implicit OAuth routes with every saved account's own catalog.
@@ -472,7 +540,9 @@ pub(super) fn multiprovider_model_routes(provider: &MultiProvider) -> Vec<ModelR
             }
         }
     }
-    expand_saved_account_routes(routes)
+    let mut routes = expand_saved_account_routes(routes);
+    retain_visible_provider_routes(&mut routes);
+    routes
 }
 
 /// Anthropic models via OAuth and/or API key.
@@ -639,6 +709,37 @@ fn append_openai_compatible_profile_routes(
             continue;
         }
         let resolved = crate::provider_catalog::resolve_openai_compatible_profile(profile);
+
+        // When a named config profile (`[providers.<name>]`) is active, the
+        // generic `openai-compatible` slot borrows its configuration for
+        // auth-test. Do not emit a duplicate generic provider route alongside
+        // that named profile unless the generic slot has its own credentials.
+        if profile.id == crate::provider_catalog::OPENAI_COMPAT_PROFILE.id
+            && crate::provider_catalog::active_named_provider_profile_credential_source().is_some()
+        {
+            let has_own_key = crate::provider_catalog::load_api_key_from_env_or_config(
+                &resolved.api_key_env,
+                &resolved.env_file,
+            )
+            .is_some();
+            let has_own_local = !resolved.requires_api_key
+                && (crate::provider_catalog::api_base_uses_localhost(&resolved.api_base)
+                    || crate::provider_catalog::load_env_value_from_env_or_config(
+                        crate::provider_catalog::OPENAI_COMPAT_LOCAL_ENABLED_ENV,
+                        &resolved.env_file,
+                    )
+                    .map(|value| {
+                        matches!(
+                            value.trim().to_ascii_lowercase().as_str(),
+                            "1" | "true" | "yes" | "on"
+                        )
+                    })
+                    .unwrap_or(false));
+            if !has_own_key && !has_own_local {
+                continue;
+            }
+        }
+
         let api_method = format!("openai-compatible:{}", resolved.id);
 
         // The active OpenRouter/OpenAI-compatible provider contributes its own

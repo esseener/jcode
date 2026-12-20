@@ -674,7 +674,10 @@ impl MultiProvider {
                     failover_reason = Some(reason.clone());
                 }
                 notes.push(note);
-                if cached_unavailability.is_none() {
+                // OpenRouter / custom OpenAI-compatible relays multiplex
+                // independent upstream models and channels, so a failure must
+                // not globally blacklist other models behind the same gateway.
+                if candidate != ActiveProvider::OpenRouter && cached_unavailability.is_none() {
                     record_provider_unavailable_for_account(key, &reason);
                 }
                 if candidate == active
@@ -739,7 +742,13 @@ impl MultiProvider {
                     ));
                     notes.push(format!("{}: {}", label, display_summary));
                     if decision.should_failover() {
-                        if decision.should_mark_provider_unavailable() {
+                        if decision.should_mark_provider_unavailable()
+                            && candidate != ActiveProvider::OpenRouter
+                        {
+                            // OpenRouter / custom OpenAI-compatible relays
+                            // multiplex independent upstream models and channels,
+                            // so one model's 429/error must not globally blacklist
+                            // every other model behind the same gateway.
                             record_provider_unavailable_for_account(key, &summary);
                         }
                         if candidate == active
@@ -1002,6 +1011,7 @@ impl MultiProvider {
         provider.set_model(model)?;
         registry.set_active_compatible_profile(profile_name.to_string());
         self.set_active_provider(ActiveProvider::OpenRouter);
+        clear_provider_unavailable_for_account("openrouter");
         Ok(())
     }
 
@@ -1305,6 +1315,7 @@ impl MultiProvider {
         provider.set_model(model)?;
         registry.set_active_compatible_profile(profile_id);
         self.set_active_provider(ActiveProvider::OpenRouter);
+        clear_provider_unavailable_for_account("openrouter");
         Ok(())
     }
 
@@ -1329,6 +1340,9 @@ impl MultiProvider {
     }
 
     fn handle_auth_changed(&self, preserve_existing_openrouter_profile: bool) {
+        // Live config.toml edits (`[providers.<name>]`, `hidden_providers`)
+        // must take effect before routes and auth snapshots are rebuilt.
+        crate::config::Config::invalidate_cache();
         crate::logging::auth_event("auth_changed_received", "multi-provider", &[]);
         // Credentials feed route availability/pricing, so every memoized
         // catalog in the process is stale the moment auth changes.
@@ -1373,9 +1387,57 @@ impl MultiProvider {
                 .map(|pin| format!("{model}@{pin}"))
                 .unwrap_or(model)
         });
-        if openrouter::has_credentials() {
-            match external::instantiate_openrouter_runtime(external::OpenRouterRuntimeSpec::Default)
-            {
+        // Target the named profile that should own the OpenRouter slot: an
+        // already-active named profile, else the env-selected one, else the
+        // configured default provider (mirrors `startup.rs`).
+        let cfg = crate::config::config();
+        let named_profile_name = self
+            .openrouter_provider()
+            .and_then(|existing| existing.direct_openai_compatible_route_parts())
+            .and_then(|(_provider, api_method, _detail)| {
+                api_method
+                    .strip_prefix("openai-compatible:")
+                    .map(str::to_string)
+            })
+            .filter(|name| cfg.providers.contains_key(name))
+            .or_else(|| {
+                jcode_env::var("JCODE_NAMED_PROVIDER_PROFILE")
+                    .ok()
+                    .map(|v| v.trim().to_string())
+                    .filter(|v| !v.is_empty() && cfg.providers.contains_key(v))
+            })
+            .or_else(|| {
+                cfg.provider
+                    .default_provider
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|name| cfg.providers.contains_key(*name))
+                    .map(str::to_string)
+            });
+        let openrouter_spec = named_profile_name
+            .and_then(|name| {
+                cfg.providers.get(&name).and_then(|profile| {
+                    if matches!(
+                        profile.provider_type,
+                        crate::config::NamedProviderType::AnthropicCompatible
+                    ) {
+                        None
+                    } else {
+                        Some(external::OpenRouterRuntimeSpec::NamedProfile {
+                            name: name.clone(),
+                            config: profile.clone(),
+                        })
+                    }
+                })
+            })
+            .unwrap_or(external::OpenRouterRuntimeSpec::Default);
+        if openrouter::has_credentials()
+            || matches!(
+                openrouter_spec,
+                external::OpenRouterRuntimeSpec::NamedProfile { .. }
+            )
+        {
+            match external::instantiate_openrouter_runtime(openrouter_spec) {
                 Ok(provider) => {
                     let should_install = if preserve_existing_openrouter_profile {
                         self.openrouter_provider()
@@ -2096,6 +2158,7 @@ impl Provider for MultiProvider {
             registry.install_compatible_profile(GROK_BUILD_PROFILE_ID, provider);
             registry.set_active_compatible_profile(GROK_BUILD_PROFILE_ID);
             self.set_active_provider(ActiveProvider::OpenRouter);
+            clear_provider_unavailable_for_account("openrouter");
             return Ok(());
         }
 
