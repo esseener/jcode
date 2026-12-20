@@ -30,7 +30,7 @@ impl App {
 
         let inside_tmux = jcode_env::var_os("TMUX").is_some();
         let term_program = jcode_env::var("TERM_PROGRAM").ok();
-        let target = terminal_setup::diagnose(term_program.as_deref(), inside_tmux);
+        let target = terminal_setup::diagnose_from_env(term_program.as_deref(), inside_tmux);
 
         let home = match jcode_env::home_dir() {
             Some(home) => home,
@@ -60,7 +60,7 @@ impl App {
                     target.activation_note()
                 )));
             }
-            Ok(Applied::Manual { message }) => {
+            Ok(Applied::Manual { message }) | Ok(Applied::Guidance { message }) => {
                 self.push_display_message(DisplayMessage::system(message));
             }
             Err(err) => {

@@ -37,6 +37,9 @@ pub enum Applied {
     AlreadyConfigured,
     /// Cannot be fixed by writing config; the message explains what to do.
     Manual { message: String },
+    /// Config exists but cannot be rewritten safely (e.g. JSONC comments);
+    /// the message carries a copy-paste snippet. The file is left untouched.
+    Guidance { message: String },
 }
 
 /// A terminal whose Shift+Enter behavior jcode can configure.
@@ -48,6 +51,8 @@ pub enum SetupTarget {
     Tmux,
     /// WezTerm: opt in to the kitty keyboard protocol.
     WezTerm,
+    /// Windows Terminal: remap Shift+Enter via `actions` in settings.json.
+    WindowsTerminal,
 }
 
 impl SetupTarget {
@@ -56,6 +61,7 @@ impl SetupTarget {
             Self::AppleTerminal => "Terminal.app",
             Self::Tmux => "tmux",
             Self::WezTerm => "WezTerm",
+            Self::WindowsTerminal => "Windows Terminal",
         }
     }
 
@@ -65,6 +71,7 @@ impl SetupTarget {
             Self::AppleTerminal => "Quit and reopen Terminal.app to pick up the key mapping.",
             Self::Tmux => "Run `tmux source ~/.tmux.conf`, then restart jcode.",
             Self::WezTerm => "Restart WezTerm to pick up the config change.",
+            Self::WindowsTerminal => "Restart Windows Terminal to pick up the key binding.",
         }
     }
 }
@@ -105,6 +112,9 @@ set -as terminal-features 'xterm*:extkeys'
 
 /// The WezTerm setting that opts in to the kitty keyboard protocol.
 pub const WEZTERM_CONFIG_LINE: &str = "config.enable_kitty_keyboard = true";
+
+/// The `actions` entry that makes Windows Terminal send Shift+Enter as CSI u.
+pub const WINDOWS_TERMINAL_SHIFT_ENTER_SNIPPET: &str = "{\"command\": {\"action\": \"sendInput\", \"input\": \"\\u001b[13;2u\"}, \"keys\": \"shift+enter\"}";
 
 /// Marker used to detect a block this command already wrote, so re-running is
 /// idempotent instead of appending duplicates.
@@ -184,8 +194,28 @@ pub fn diagnose(term_program: Option<&str>, inside_tmux: bool) -> SetupTarget {
     }
     match term_program.map(str::to_ascii_lowercase).as_deref() {
         Some("wezterm") => SetupTarget::WezTerm,
+        Some("windows_terminal") | Some("windowsterminal") => SetupTarget::WindowsTerminal,
         _ => SetupTarget::AppleTerminal,
     }
+}
+
+/// Like [`diagnose`], but a present `WT_SESSION` (set by Windows Terminal
+/// for every pane) wins over `TERM_PROGRAM` when not inside tmux.
+pub fn diagnose_with_wt_session(
+    term_program: Option<&str>,
+    inside_tmux: bool,
+    wt_session_present: bool,
+) -> SetupTarget {
+    if !inside_tmux && wt_session_present {
+        return SetupTarget::WindowsTerminal;
+    }
+    diagnose(term_program, inside_tmux)
+}
+
+/// Diagnose using the real `WT_SESSION` environment variable.
+pub fn diagnose_from_env(term_program: Option<&str>, inside_tmux: bool) -> SetupTarget {
+    let wt_session_present = std::env::var_os("WT_SESSION").is_some();
+    diagnose_with_wt_session(term_program, inside_tmux, wt_session_present)
 }
 
 /// Apply the fix for `target`, or return instructions when config cannot do it.
@@ -194,6 +224,152 @@ pub fn apply(target: SetupTarget, home: &Path) -> std::io::Result<Applied> {
         SetupTarget::Tmux => apply_tmux(home),
         SetupTarget::WezTerm => apply_wezterm(home),
         SetupTarget::AppleTerminal => Ok(apple_terminal_guidance()),
+        SetupTarget::WindowsTerminal => apply_windows_terminal_from_env(home),
+    }
+}
+
+/// Resolve `%LOCALAPPDATA%` (falling back under the home dir) and configure
+/// Windows Terminal there.
+pub fn apply_windows_terminal_from_env(home: &Path) -> std::io::Result<Applied> {
+    let local_app_data = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join("AppData").join("Local"));
+    apply_windows_terminal(&local_app_data)
+}
+
+/// Candidate `settings.json` locations under `%LOCALAPPDATA%`, in order:
+/// stable Store build, Preview Store build, then the unpackaged install.
+pub fn windows_terminal_settings_candidates(local_app_data: &Path) -> Vec<PathBuf> {
+    vec![
+        local_app_data
+            .join("Packages")
+            .join("Microsoft.WindowsTerminal_8wekyb3d8bbwe")
+            .join("LocalState")
+            .join("settings.json"),
+        local_app_data
+            .join("Packages")
+            .join("Microsoft.WindowsTerminalPreview_8wekyb3d8bbwe")
+            .join("LocalState")
+            .join("settings.json"),
+        local_app_data
+            .join("Microsoft")
+            .join("Windows Terminal")
+            .join("settings.json"),
+    ]
+}
+
+fn windows_terminal_keys_match(value: &serde_json::Value) -> bool {
+    let matches_one = |s: &str| s.trim().eq_ignore_ascii_case("shift+enter");
+    match value {
+        serde_json::Value::String(s) => matches_one(s),
+        serde_json::Value::Array(items) => items
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .any(matches_one),
+        _ => false,
+    }
+}
+
+/// Whether `settings` (parsed) already binds Shift+Enter, in `actions` or
+/// the legacy `keybindings` array; `keys` may be a string or a string array.
+pub fn windows_terminal_has_shift_enter(settings: &serde_json::Value) -> bool {
+    ["actions", "keybindings"].iter().any(|key| {
+        settings
+            .get(*key)
+            .and_then(serde_json::Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .any(|item| item.get("keys").is_some_and(windows_terminal_keys_match))
+            })
+            .unwrap_or(false)
+    })
+}
+
+fn windows_terminal_shift_enter_entry() -> serde_json::Value {
+    serde_json::json!({
+        "command": {"action": "sendInput", "input": SHIFT_ENTER_CSI_U},
+        "keys": "shift+enter"
+    })
+}
+
+/// `raw` settings text after ensuring the Shift+Enter action is present.
+/// `Ok(None)` = already configured; `Err` = not safely rewritable (JSONC
+/// comments or malformed), so the caller must not touch the file.
+pub fn windows_terminal_config_with_shift_enter(raw: &str) -> Result<Option<String>, String> {
+    if raw.trim().is_empty() {
+        let fresh = serde_json::json!({
+            "actions": [windows_terminal_shift_enter_entry()]
+        });
+        return serde_json::to_string_pretty(&fresh)
+            .map(|s| Some(format!("{s}\n")))
+            .map_err(|e| e.to_string());
+    }
+    let mut value: serde_json::Value =
+        serde_json::from_str(raw).map_err(|e| format!("not plain JSON (JSONC comments?): {e}"))?;
+    if windows_terminal_has_shift_enter(&value) {
+        return Ok(None);
+    }
+    let Some(object) = value.as_object_mut() else {
+        return Err("settings.json root is not a JSON object".to_string());
+    };
+    match object.get_mut("actions") {
+        Some(serde_json::Value::Array(actions)) => {
+            actions.push(windows_terminal_shift_enter_entry());
+        }
+        Some(_) => return Err("\"actions\" is not an array".to_string()),
+        None => {
+            object.insert(
+                "actions".to_string(),
+                serde_json::Value::Array(vec![windows_terminal_shift_enter_entry()]),
+            );
+        }
+    }
+    serde_json::to_string_pretty(&value)
+        .map(|s| Some(format!("{s}\n")))
+        .map_err(|e| e.to_string())
+}
+
+/// Configure Windows Terminal's `settings.json` for Shift+Enter. The first
+/// existing candidate wins; if none exists the stable Store path is used.
+/// A file that is not plain JSON yields [`Applied::Guidance`] untouched.
+pub fn apply_windows_terminal(local_app_data: &Path) -> std::io::Result<Applied> {
+    let candidates = windows_terminal_settings_candidates(local_app_data);
+    let path = candidates
+        .iter()
+        .find(|candidate| candidate.exists())
+        .cloned()
+        .unwrap_or_else(|| {
+            candidates
+                .first()
+                .cloned()
+                .unwrap_or_else(|| local_app_data.join("settings.json"))
+        });
+    let existing = if path.exists() {
+        std::fs::read_to_string(&path)?
+    } else {
+        String::new()
+    };
+    match windows_terminal_config_with_shift_enter(&existing) {
+        Ok(None) => Ok(Applied::AlreadyConfigured),
+        Ok(Some(updated)) => {
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            std::fs::write(&path, updated)?;
+            Ok(Applied::Changed {
+                detail: format!("Updated {}", path.display()),
+            })
+        }
+        Err(err) => Ok(Applied::Guidance {
+            message: format!(
+                "Windows Terminal settings could not be rewritten safely ({err}), so {} was left unchanged. \
+                 Add this entry to \"actions\" in {}:\n{}",
+                path.display(),
+                path.display(),
+                WINDOWS_TERMINAL_SHIFT_ENTER_SNIPPET
+            ),
+        }),
     }
 }
 
@@ -515,6 +691,121 @@ mod tests {
     }
 
     #[test]
+    fn windows_terminal_is_diagnosed_from_term_program_and_wt_session() {
+        assert_eq!(
+            diagnose(Some("windows_terminal"), false),
+            SetupTarget::WindowsTerminal
+        );
+        assert_eq!(
+            diagnose(Some("WindowsTerminal"), false),
+            SetupTarget::WindowsTerminal
+        );
+        // WT_SESSION wins over TERM_PROGRAM, but tmux still masks everything.
+        assert_eq!(
+            diagnose_with_wt_session(Some("wezterm"), false, true),
+            SetupTarget::WindowsTerminal
+        );
+        assert_eq!(
+            diagnose_with_wt_session(None, true, true),
+            SetupTarget::Tmux
+        );
+        assert_eq!(
+            diagnose_with_wt_session(Some("wezterm"), false, false),
+            SetupTarget::WezTerm
+        );
+    }
+
+    #[test]
+    fn windows_terminal_first_write_appends_shift_enter_action() {
+        let updated = windows_terminal_config_with_shift_enter(r#"{"actions":[]}"#)
+            .expect("parse")
+            .expect("should update");
+        let parsed: serde_json::Value = serde_json::from_str(&updated).expect("valid json");
+        let action = &parsed["actions"][0];
+        assert_eq!(action["keys"], "shift+enter");
+        assert_eq!(action["command"]["action"], "sendInput");
+        assert_eq!(action["command"]["input"], "\u{1b}[13;2u");
+        // Also: no actions key yet, and candidates come in documented order.
+        let created = windows_terminal_config_with_shift_enter("{}")
+            .expect("parse")
+            .expect("should update");
+        assert!(created.contains("shift+enter"));
+        let candidates = windows_terminal_settings_candidates(Path::new("LOCAL"));
+        assert_eq!(candidates.len(), 3);
+        assert!(
+            candidates[0].ends_with(
+                Path::new("Packages")
+                    .join("Microsoft.WindowsTerminal_8wekyb3d8bbwe")
+                    .join("LocalState")
+                    .join("settings.json")
+            )
+        );
+        assert!(
+            candidates[1]
+                .to_string_lossy()
+                .contains("WindowsTerminalPreview")
+        );
+        assert!(
+            candidates[2].ends_with(
+                Path::new("Microsoft")
+                    .join("Windows Terminal")
+                    .join("settings.json")
+            )
+        );
+    }
+
+    #[test]
+    fn windows_terminal_shift_enter_binding_is_idempotent() {
+        // String form, different casing.
+        assert!(
+            windows_terminal_config_with_shift_enter(
+                r#"{"actions":[{"keys":"SHIFT+ENTER","command":"x"}]}"#
+            )
+            .expect("parse")
+            .is_none()
+        );
+        // Legacy keybindings with array form.
+        assert!(
+            windows_terminal_config_with_shift_enter(
+                r#"{"keybindings":[{"keys":["Shift+Enter"],"command":"x"}]}"#
+            )
+            .expect("parse")
+            .is_none()
+        );
+        // Through apply(): first write changes, second is a no-op.
+        let local = tempfile::tempdir().expect("tempdir");
+        assert!(matches!(
+            apply_windows_terminal(local.path()).expect("apply"),
+            Applied::Changed { .. }
+        ));
+        assert_eq!(
+            apply_windows_terminal(local.path()).expect("reapply"),
+            Applied::AlreadyConfigured
+        );
+    }
+
+    #[test]
+    fn windows_terminal_jsonc_falls_back_to_guidance_without_touching_file() {
+        let raw = "{\n    // user comment\n    \"actions\": []\n}";
+        assert!(windows_terminal_config_with_shift_enter(raw).is_err());
+        let local = tempfile::tempdir().expect("tempdir");
+        let path = windows_terminal_settings_candidates(local.path())[0].clone();
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
+        std::fs::write(&path, raw).expect("seed");
+        match apply_windows_terminal(local.path()).expect("apply") {
+            Applied::Guidance { message } => {
+                assert!(
+                    message.contains(WINDOWS_TERMINAL_SHIFT_ENTER_SNIPPET),
+                    "{message}"
+                );
+                assert!(message.contains("shift+enter"), "{message}");
+            }
+            other => panic!("expected Guidance, got {other:?}"),
+        }
+        assert_eq!(std::fs::read_to_string(&path).expect("reread"), raw);
+    }
+
+    #[test]
     fn every_target_explains_how_to_activate_the_change() {
         // Writing config without telling the user to reload leaves them thinking
         // the fix did not work.
@@ -522,6 +813,7 @@ mod tests {
             SetupTarget::AppleTerminal,
             SetupTarget::Tmux,
             SetupTarget::WezTerm,
+            SetupTarget::WindowsTerminal,
         ] {
             assert!(!target.label().is_empty());
             assert!(

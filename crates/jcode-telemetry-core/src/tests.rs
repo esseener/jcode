@@ -167,6 +167,108 @@ fn environment_opt_out_takes_precedence_over_marker_file() {
 }
 
 #[test]
+fn cn_default_disabled_is_marker_file_not_environment_lock() {
+    let _guard = lock_test_env();
+    // China default: off, reported as MarkerFile, and crucially the env
+    // lock predicate stays false so UI does not present it as read-only.
+    assert!(!opt_out_forced_by_env());
+    assert_eq!(
+        opt_out_source_with_default(true),
+        Some(TelemetryOptOutSource::MarkerFile)
+    );
+    assert_eq!(opt_out_source_with_default(false), None);
+    assert!(opt_out_forced_with_default(true));
+    assert!(!opt_out_forced_with_default(false));
+}
+
+#[test]
+fn cn_allow_env_enables_telemetry_under_cn_default() {
+    let _guard = lock_test_env();
+    jcode_core::env::set_var("JCODE_CN_ALLOW_TELEMETRY", "1");
+    assert_eq!(opt_out_source_with_default(true), None);
+    assert!(!opt_out_forced_by_env());
+}
+
+#[test]
+fn allow_telemetry_marker_enables_telemetry_under_cn_default() {
+    let _guard = lock_test_env();
+    assert_eq!(
+        opt_out_source_with_default(true),
+        Some(TelemetryOptOutSource::MarkerFile)
+    );
+    let allow_path = opt_in_marker_path().expect("allow telemetry marker path");
+    if let Some(parent) = allow_path.parent() {
+        std::fs::create_dir_all(parent).unwrap();
+    }
+    std::fs::write(&allow_path, b"1").unwrap();
+    assert_eq!(opt_out_source_with_default(true), None);
+}
+
+#[test]
+fn set_usage_telemetry_enabled_true_persists_opt_in_marker() {
+    let _guard = lock_test_env();
+    assert!(set_usage_telemetry_enabled(false));
+    assert_eq!(
+        opt_out_source_with_default(true),
+        Some(TelemetryOptOutSource::MarkerFile)
+    );
+    assert!(set_usage_telemetry_enabled(true));
+    let allow_path = opt_in_marker_path().expect("allow telemetry marker path");
+    assert!(allow_path.exists());
+    assert_eq!(std::fs::read(&allow_path).unwrap(), b"1");
+    assert!(
+        !opt_out_marker_path()
+            .expect("no telemetry marker path")
+            .exists()
+    );
+    assert_eq!(opt_out_source_with_default(true), None);
+}
+
+#[test]
+fn set_usage_telemetry_enabled_false_clears_opt_in_marker() {
+    let _guard = lock_test_env();
+    assert!(set_usage_telemetry_enabled(true));
+    assert!(
+        opt_in_marker_path()
+            .expect("allow telemetry marker path")
+            .exists()
+    );
+    assert!(set_usage_telemetry_enabled(false));
+    assert!(
+        !opt_in_marker_path()
+            .expect("allow telemetry marker path")
+            .exists()
+    );
+    assert!(
+        opt_out_marker_path()
+            .expect("no telemetry marker path")
+            .exists()
+    );
+    assert_eq!(
+        opt_out_source_with_default(true),
+        Some(TelemetryOptOutSource::MarkerFile)
+    );
+}
+
+#[test]
+fn environment_opt_out_vetoes_allow_telemetry_marker() {
+    let _guard = lock_test_env();
+    assert!(set_usage_telemetry_enabled(true));
+    assert_eq!(opt_out_source_with_default(true), None);
+    jcode_core::env::set_var("JCODE_NO_TELEMETRY", "1");
+    assert!(opt_out_forced_by_env());
+    assert_eq!(
+        opt_out_source_with_default(true),
+        Some(TelemetryOptOutSource::Environment)
+    );
+    assert_eq!(
+        opt_out_source_with_default(false),
+        Some(TelemetryOptOutSource::Environment)
+    );
+    assert_eq!(opt_out_source(), Some(TelemetryOptOutSource::Environment));
+}
+
+#[test]
 fn test_is_ci_detects_ci_env() {
     let _guard = lock_test_env();
     // Clear any inherited CI markers so the baseline is deterministic.

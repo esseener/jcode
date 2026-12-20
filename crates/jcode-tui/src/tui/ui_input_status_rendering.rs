@@ -1,6 +1,7 @@
 //! Composer, status, and notification rendering.
 
 use super::*;
+use crate::tui::i18n;
 
 pub(crate) fn format_last_response_age(elapsed: std::time::Duration) -> Option<String> {
     let secs = elapsed.as_secs();
@@ -75,7 +76,7 @@ pub(in super::super) fn draw_status(
     );
 
     let queued_suffix = if pending_count > 0 {
-        format!(" · +{} queued", pending_count)
+        format!(" · +{} {}", pending_count, i18n::t("queued", "已排队"))
     } else {
         String::new()
     };
@@ -107,8 +108,11 @@ pub(in super::super) fn draw_status(
             Span::styled(spinner, Style::default().fg(rgb(255, 193, 7))),
             Span::styled(
                 format!(
-                    " Rate limited. Auto-retry in {}...{}",
-                    time_str, queued_suffix
+                    " {}. {} {}...{}",
+                    i18n::t("Rate limited", "已限流"),
+                    i18n::t("Auto-retry in", "自动重试于"),
+                    time_str,
+                    queued_suffix
                 ),
                 Style::default().fg(rgb(255, 193, 7)),
             ),
@@ -208,7 +212,11 @@ pub(in super::super) fn draw_status(
                     Span::styled("↻ ", Style::default().fg(rgb(255, 193, 7))),
                     Span::styled(
                         format!(
-                            "network disconnected, waiting to retry · {} · {}",
+                            "{} · {} · {}",
+                            i18n::t(
+                                "network disconnected, waiting to retry",
+                                "网络已断开，等待重试"
+                            ),
                             listener,
                             format_elapsed(elapsed)
                         ),
@@ -401,7 +409,13 @@ pub(in super::super) fn composer_text_hint(app: &dyn TuiState) -> Option<(&'stat
         return Some((hint, shell_mode_color()));
     }
     if app.next_prompt_new_session_armed() {
-        return Some(("  ↗ Next prompt opens a new session", rgb(120, 200, 255)));
+        return Some((
+            i18n::t(
+                "  ↗ Next prompt opens a new session",
+                "  ↗ 下条提示将打开新会话",
+            ),
+            rgb(120, 200, 255),
+        ));
     }
     None
 }
@@ -421,9 +435,9 @@ pub(in super::super) fn composer_inline_queue_hint(app: &dyn TuiState) -> Option
         return None;
     }
     Some(if app.queue_mode() {
-        "Ctrl/Cmd+Enter to send now"
+        i18n::t("Ctrl/Cmd+Enter to send now", "Ctrl/Cmd+Enter 立即发送")
     } else {
-        "Ctrl/Cmd+Enter to queue"
+        i18n::t("Ctrl/Cmd+Enter to queue", "Ctrl/Cmd+Enter 排队发送")
     })
 }
 
@@ -861,7 +875,7 @@ pub(in super::super) fn build_notification_spans(app: &dyn TuiState) -> Vec<Span
     if app.has_stashed_input() {
         push_sep(&mut spans);
         spans.push(Span::styled(
-            "📋 stash",
+            i18n::t("📋 stash", "📋 已暂存"),
             Style::default().fg(rgb(255, 193, 7)),
         ));
     }

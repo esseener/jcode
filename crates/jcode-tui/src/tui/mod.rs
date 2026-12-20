@@ -55,6 +55,7 @@ mod text_filter;
 
 mod focus_carryover;
 pub mod info_widget;
+pub(crate) mod i18n;
 mod info_widget_layout;
 mod info_widget_overview;
 mod info_widget_settle;

@@ -26,6 +26,7 @@ use crate::message::ConnectionPhase;
 use crate::tui::app;
 use crate::tui::color_support::rgb;
 use crate::tui::detect_kv_cache_problem;
+use crate::tui::i18n;
 use crate::tui::info_widget::occasional_status_tip;
 use crate::tui::layout_utils;
 use crate::tui::session_facts;
@@ -65,8 +66,14 @@ fn composer_mode(input: &str, is_remote_mode: bool) -> ComposerMode {
 
 fn shell_mode_hint(mode: ComposerMode) -> Option<&'static str> {
     match mode {
-        ComposerMode::ShellLocal => Some("  shell mode · Enter runs locally"),
-        ComposerMode::ShellRemote => Some("  shell mode · Enter runs on server"),
+        ComposerMode::ShellLocal => Some(i18n::t(
+            "  shell mode · Enter runs locally",
+            "  Shell \u{6a21}\u{5f0f} \u{00b7} \u{6309}\u{56de}\u{8f66}\u{5728}\u{672c}\u{673a}\u{8fd0}\u{884c}",
+        )),
+        ComposerMode::ShellRemote => Some(i18n::t(
+            "  shell mode · Enter runs on server",
+            "  Shell \u{6a21}\u{5f0f} \u{00b7} \u{6309}\u{56de}\u{8f66}\u{5728}\u{670d}\u{52a1}\u{5668}\u{8fd0}\u{884c}",
+        )),
         _ => None,
     }
 }

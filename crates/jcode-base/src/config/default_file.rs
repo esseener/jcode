@@ -500,6 +500,12 @@ mcp_tools_token_threshold = 8000
 # parallelize calls, and keep intermediate results out of the conversation.
 # Env override: JCODE_CODEMODE=0 to disable.
 codemode = true
+# Long tool outputs: outputs longer than JCODE_TOOL_OUTPUT_SPILL_CHARS
+# characters are spilled to ~/.jcode/tool-outputs/ with a head/tail preview
+# kept inline, instead of being truncated in place.
+# Default: 32768 (32K characters). Set JCODE_TOOL_OUTPUT_SPILL_CHARS=0 to
+# disable spilling entirely (outputs then fall back to the 512K history cap).
+# Example: export JCODE_TOOL_OUTPUT_SPILL_CHARS=8192 for tighter previews.
 
 [compaction]
 # Reactive uses fixed thresholds. Proactive predicts future growth.
@@ -614,6 +620,37 @@ cross_provider_failover = "countdown"
 # WebSocket permessage-deflate for ChatGPT/OpenAI Responses sockets.
 # Env override: JCODE_REQUEST_COMPRESSION.
 # request_compression = "auto"
+
+# Custom per-model pricing for domestic models and local relays (USD per
+# million tokens, i.e. per MTok). Built-in catalogs often have no price for
+# CN models (DeepSeek/Qwen/GLM/...), local OpenAI-compatible relays, or
+# self-hosted endpoints, so usage would otherwise show as unpriced. Add a
+# [providers.<name>.pricing] table under any named provider profile; exact
+# model ids win, then a bare-model match, then the "*" wildcard default.
+# The key names below are the real config keys: input_per_mtok maps to
+# input_per_million, output_per_mtok to output_per_million,
+# cache_read_per_mtok to cache_read_per_million, and cache_write_per_mtok
+# to cache_write_per_million.
+# Prices you set win over every built-in and catalog price, including on
+# loopback relays. cache_read/cache_write are optional.
+#
+# Example: a local relay profile named "myrelay" serving a CN model:
+# [providers.myrelay]
+# base_url = "http://127.0.0.1:9999/v1"
+# api_key_env = "MYRELAY_API_KEY"
+#
+# [providers.myrelay.pricing."qwen3-max"]
+# input_per_million = 2.0
+# output_per_million = 8.0
+# cache_read_per_million = 0.5
+# cache_write_per_million = 2.5
+#
+# # "*" prices any model on this relay without a more specific entry:
+# [providers.myrelay.pricing."*"]
+# input_per_million = 3.0
+# output_per_million = 9.0
+# cache_read_per_million = 0.75
+# cache_write_per_million = 3.75
 
 [server]
 # Who executes autonomous wake requests from background completion/stall,
@@ -1075,6 +1112,65 @@ mod tests {
             template.contains("/colors"),
             "the template should point at the /colors command"
         );
+    }
+
+    /// The CN cost-guardrail notes are only useful if a user can find them in
+    /// the generated file and copy a pricing example that actually parses.
+    #[test]
+    fn default_config_template_documents_cn_cost_guardrails() {
+        let template = Config::default_config_file_contents();
+        for expected in [
+            "[providers.<name>.pricing]",
+            "input_per_million",
+            "output_per_million",
+            "cache_read_per_million",
+            "cache_write_per_million",
+            "input_per_mtok",
+            "output_per_mtok",
+            "cache_read_per_mtok",
+            "cache_write_per_mtok",
+            "JCODE_TOOL_OUTPUT_SPILL_CHARS",
+            "32768",
+        ] {
+            assert!(
+                template.contains(expected),
+                "template should document {expected}"
+            );
+        }
+        assert!(
+            template.contains(r#"[providers.myrelay.pricing."*"]"#),
+            "template should show the \"*\" wildcard pricing example"
+        );
+        // The uncommented pricing example must parse into the providers table.
+        let example = r#"
+[providers.myrelay]
+base_url = "http://127.0.0.1:9999/v1"
+api_key_env = "MYRELAY_API_KEY"
+
+[providers.myrelay.pricing."qwen3-max"]
+input_per_million = 2.0
+output_per_million = 8.0
+cache_read_per_million = 0.5
+cache_write_per_million = 2.5
+
+[providers.myrelay.pricing."*"]
+input_per_million = 3.0
+output_per_million = 9.0
+"#;
+        let parsed: Config = toml::from_str(example).expect("pricing example must parse");
+        let relay = parsed
+            .providers
+            .get("myrelay")
+            .expect("myrelay pricing profile should parse");
+        let exact = relay
+            .pricing
+            .get("qwen3-max")
+            .expect("exact model pricing should parse");
+        assert_eq!(exact.input_per_million, 2.0);
+        assert_eq!(exact.output_per_million, 8.0);
+        assert_eq!(exact.cache_read_per_million, Some(0.5));
+        assert_eq!(exact.cache_write_per_million, Some(2.5));
+        assert!(relay.pricing.contains_key("*"));
     }
 
     /// Uncommenting the documented color example must actually work, which is

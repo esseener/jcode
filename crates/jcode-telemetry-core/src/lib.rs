@@ -451,12 +451,53 @@ pub struct TelemetryStatus {
 }
 
 pub fn opt_out_source() -> Option<TelemetryOptOutSource> {
+    opt_out_source_with_default(cn_default_disabled())
+}
+
+/// China-edition default gate.
+///
+/// Production builds default telemetry off. Test builds default it on so the
+/// upstream test suite exercises the enabled paths without every fixture
+/// having to opt in explicitly; tests for the China default pass `true` to
+/// [`opt_out_source_with_default`] directly.
+fn cn_default_disabled() -> bool {
+    #[cfg(not(test))]
+    {
+        true
+    }
+    #[cfg(test)]
+    {
+        false
+    }
+}
+
+/// Pure opt-out resolution with the China-edition default made explicit.
+///
+/// Priority, highest first:
+/// 1. an explicit opt-out env var (`JCODE_NO_TELEMETRY` / `DO_NOT_TRACK`) is a
+///    hard veto and reports [`TelemetryOptOutSource::Environment`] so UI can
+///    present the toggle as read-only;
+/// 2. a persisted `no_telemetry` marker reports
+///    [`TelemetryOptOutSource::MarkerFile`];
+/// 3. the China-edition default (no `allow_telemetry` marker and no truthy
+///    `JCODE_CN_ALLOW_TELEMETRY`) also reports `MarkerFile`. It is off by
+///    default but is *not* an env lock: the user can turn it on in-app and
+///    that choice persists via the `allow_telemetry` marker;
+/// 4. otherwise telemetry is enabled (`None`).
+fn opt_out_source_with_default(cn_default_disabled: bool) -> Option<TelemetryOptOutSource> {
     if opt_out_forced_by_env() {
         return Some(TelemetryOptOutSource::Environment);
     }
-    opt_out_marker_path()
-        .is_some_and(|path| path.exists())
-        .then_some(TelemetryOptOutSource::MarkerFile)
+    if opt_out_marker_path().is_some_and(|path| path.exists()) {
+        return Some(TelemetryOptOutSource::MarkerFile);
+    }
+    if cn_default_disabled
+        && !env_var_is_truthy("JCODE_CN_ALLOW_TELEMETRY")
+        && !opt_in_marker_path().is_some_and(|path| path.exists())
+    {
+        return Some(TelemetryOptOutSource::MarkerFile);
+    }
+    None
 }
 
 /// Return the current telemetry state without creating a telemetry identity or
@@ -492,6 +533,15 @@ fn opt_out_marker_path() -> Option<std::path::PathBuf> {
     storage::jcode_dir().ok().map(|d| d.join("no_telemetry"))
 }
 
+/// Marker file recording an explicit in-app opt-in (`/telemetry on`, the
+/// Desktop settings toggle, `jcode telemetry enable`). The China edition
+/// defaults telemetry off, so this marker is what makes an in-app opt-in
+/// survive restarts; removing it (opt-out) restores the silent default
+/// together with the `no_telemetry` marker.
+fn opt_in_marker_path() -> Option<std::path::PathBuf> {
+    storage::jcode_dir().ok().map(|d| d.join("allow_telemetry"))
+}
+
 /// Whether telemetry is disabled by an environment variable rather than by the
 /// persisted marker. Env opt-outs win, so UI should present themselves as
 /// read-only in that case.
@@ -504,28 +554,34 @@ fn env_var_is_truthy(name: &str) -> bool {
     })
 }
 
-/// China-edition default: telemetry stays off unless the user explicitly sets
-/// `JCODE_CN_ALLOW_TELEMETRY` to a truthy value. Explicit opt-outs always win.
+/// China-edition default: telemetry stays off unless the user explicitly
+/// opts in (in-app marker or `JCODE_CN_ALLOW_TELEMETRY`). Boolean view of
+/// [`opt_out_source_with_default`]; retained for the existing unit tests.
+#[cfg(test)]
 fn opt_out_forced_with_default(cn_default_disabled: bool) -> bool {
-    if cn_default_disabled && !env_var_is_truthy("JCODE_CN_ALLOW_TELEMETRY") {
-        return true;
-    }
+    opt_out_source_with_default(cn_default_disabled).is_some()
+}
+
+/// Whether an explicit opt-out env var locks telemetry off. This checks
+/// *only* `JCODE_NO_TELEMETRY` / `DO_NOT_TRACK`; the China-edition default
+/// is intentionally not folded in here, so UI must not present the default
+/// off state as an unchangeable env lock.
+pub fn opt_out_forced_by_env() -> bool {
     env_var_is_truthy("JCODE_NO_TELEMETRY") || env_var_is_truthy("DO_NOT_TRACK")
 }
 
-pub fn opt_out_forced_by_env() -> bool {
-    #[cfg(not(test))]
-    let cn_default_disabled = true;
-    #[cfg(test)]
-    let cn_default_disabled = false;
-    opt_out_forced_with_default(cn_default_disabled)
-}
-
-/// Persist the user's anonymous-usage telemetry choice. `enabled == false`
-/// writes the `no_telemetry` marker; `true` removes it. Returns whether the
+/// Persist the user's anonymous-usage telemetry choice.
+///
+/// `enabled == true` removes the `no_telemetry` marker and writes the
+/// `allow_telemetry` opt-in marker, so an explicit in-app opt-in overrides
+/// the China-edition default and survives restarts. `enabled == false`
+/// removes the opt-in marker and writes `no_telemetry`. Returns whether the
 /// change was persisted (an env-var opt-out still overrides at runtime).
 pub fn set_usage_telemetry_enabled(enabled: bool) -> bool {
     let Some(path) = opt_out_marker_path() else {
+        return false;
+    };
+    let Some(allow_path) = opt_in_marker_path() else {
         return false;
     };
     if enabled {
@@ -533,20 +589,47 @@ pub fn set_usage_telemetry_enabled(enabled: bool) -> bool {
         if path.exists() || opt_out_forced_by_env() {
             usage_outbox::clear_pending();
         }
-        match std::fs::remove_file(&path) {
+        let removed = match std::fs::remove_file(&path) {
             Ok(()) => true,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => true,
             Err(err) => {
                 logging::debug(&format!("failed to remove no_telemetry marker: {err}"));
                 false
             }
+        };
+        if !removed {
+            return false;
+        }
+        if let Some(parent) = allow_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        match std::fs::write(&allow_path, b"1") {
+            Ok(()) => {
+                logging::debug("usage telemetry opted in via marker");
+                true
+            }
+            Err(err) => {
+                logging::debug(&format!("failed to write allow_telemetry marker: {err}"));
+                false
+            }
         }
     } else {
         // Record the explicit in-app choice once, while telemetry is still
-        // enabled. Failure never prevents or delays the opt-out itself, and
-        // environment-forced opt-outs remain completely silent.
-        if !path.exists() && !opt_out_forced_by_env() {
+        // enabled. Failure never prevents or delays the opt-out itself.
+        // Gate on the resolved source so both env-forced opt-outs and the
+        // China-edition silent default stay completely silent: emitting an
+        // opt-out event for a user who never opted in would itself be a
+        // report. `opt_out_source()` is `None` only when telemetry was on.
+        if opt_out_source().is_none() {
             emit_telemetry_opt_out();
+        }
+        match std::fs::remove_file(&allow_path) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                logging::debug(&format!("failed to remove allow_telemetry marker: {err}"));
+                return false;
+            }
         }
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
