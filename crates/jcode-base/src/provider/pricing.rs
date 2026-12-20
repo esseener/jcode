@@ -180,6 +180,86 @@ fn usd_to_micros(usd: f64) -> u64 {
     (usd * 1_000_000.0).round() as u64
 }
 
+/// Bare model id with any `provider/` prefix and `@pin` suffix removed.
+fn bare_pricing_model_id(model: &str) -> &str {
+    let model = model.trim();
+    let model = model
+        .rsplit_once('@')
+        .map_or(model, |(bare, _)| bare.trim());
+    model
+        .rsplit_once('/')
+        .map_or(model, |(_, bare)| bare.trim())
+}
+
+/// Whether a `[providers.<name>]` table entry is the profile a pricing
+/// source key refers to. Matches the full source key, the
+/// `openai-compatible:`-stripped profile id, and the pre-colon segment, all
+/// case-insensitively (so `openai-compatible:magpie` finds `magpie`).
+fn custom_pricing_provider_matches(provider_name: &str, source_key: &str) -> bool {
+    let name = provider_name.trim().to_ascii_lowercase();
+    let source = source_key.trim().to_ascii_lowercase();
+    if name.is_empty() || source.is_empty() {
+        return false;
+    }
+    if name == source {
+        return true;
+    }
+    let stripped = source
+        .strip_prefix("openai-compatible:")
+        .unwrap_or(source.as_str());
+    if name == stripped {
+        return true;
+    }
+    source.split(':').next().is_some_and(|first| first == name)
+}
+
+/// Resolve a user-configured price from one provider's `pricing` table:
+/// exact model id first, then bare-model match (either side may carry a
+/// prefix), then the `"*"` default key.
+fn custom_pricing_for_model(
+    pricing: &std::collections::BTreeMap<String, crate::config::CustomModelPricing>,
+    model: &str,
+) -> Option<crate::config::CustomModelPricing> {
+    if pricing.is_empty() {
+        return None;
+    }
+    let model = model.trim();
+    for (key, value) in pricing {
+        if key.trim().eq_ignore_ascii_case(model) {
+            return Some(value.clone());
+        }
+    }
+    let bare = bare_pricing_model_id(model);
+    for (key, value) in pricing {
+        let key = key.trim();
+        if key != "*" && bare_pricing_model_id(key).eq_ignore_ascii_case(bare) {
+            return Some(value.clone());
+        }
+    }
+    pricing.get("*").cloned()
+}
+
+/// Find the `[providers.<name>]` pricing entry matching `source_key` and
+/// `model`, if the user configured one. Pure over the providers table so it
+/// can be unit-tested without touching the global config cache.
+fn custom_pricing_in_providers(
+    providers: &std::collections::BTreeMap<String, crate::config::NamedProviderConfig>,
+    source_key: &str,
+    model: &str,
+) -> Option<crate::config::CustomModelPricing> {
+    let (_, named) = providers
+        .iter()
+        .find(|(name, _)| custom_pricing_provider_matches(name, source_key))?;
+    custom_pricing_for_model(&named.pricing, model)
+}
+
+fn custom_pricing_for_source(
+    source_key: &str,
+    model: &str,
+) -> Option<crate::config::CustomModelPricing> {
+    custom_pricing_in_providers(&crate::config::config().providers, source_key, model)
+}
+
 /// Unified metered per-token pricing resolver for any provider/model pair.
 ///
 /// `source_key` is the cross-provider activity key (see
@@ -188,6 +268,8 @@ fn usd_to_micros(usd: f64) -> u64 {
 /// `openai-compatible:deepseek`, `bedrock`.
 ///
 /// Resolution order:
+///   0. User-configured `[providers.<name>]` pricing (explicit user prices
+///      win over everything, including local relays on `127.0.0.1`).
 ///   1. Curated static tables (exact, hand-reviewed) for Anthropic/OpenAI.
 ///   2. OpenRouter endpoint/catalog disk caches for OpenRouter routes.
 ///   3. The live models.dev pricing catalog cache (140+ providers).
@@ -206,6 +288,18 @@ pub fn metered_pricing_for_source_with_tier(
     model: &str,
     service_tier: Option<&str>,
 ) -> Option<RouteCheapnessEstimate> {
+    // 0. Explicit user-configured pricing for this provider profile.
+    if let Some(custom) = custom_pricing_for_source(source_key, model) {
+        return Some(RouteCheapnessEstimate::metered(
+            RouteCostSource::Heuristic,
+            RouteCostConfidence::High,
+            usd_to_micros(custom.input_per_million),
+            usd_to_micros(custom.output_per_million),
+            custom.cache_read_per_million.map(usd_to_micros),
+            Some("user-configured [providers.*] pricing".to_string()),
+        ));
+    }
+
     // 1. Curated static tables.
     let static_estimate = match source_key {
         "claude:api-key" => core_pricing::anthropic_api_pricing_with_tier(model, service_tier),
@@ -265,14 +359,34 @@ pub fn metered_usage_cost_usd(
     cache_read: u64,
     cache_creation: u64,
 ) -> Option<f64> {
-    let estimate = metered_pricing_for_source(source_key, model)?;
     let per_tok = |micros: u64| micros as f64 / 1_000_000.0 / 1_000_000.0;
-    let input_price = per_tok(estimate.input_price_per_mtok_micros?);
-    let output_price = per_tok(estimate.output_price_per_mtok_micros?);
-    let read_price = estimate
-        .cache_read_price_per_mtok_micros
-        .map(per_tok)
-        .unwrap_or(input_price);
+    // Explicit per-provider user pricing wins outright; otherwise resolve
+    // through the unified estimator and supplement it with the catalog's
+    // explicit cache-write price when one is published.
+    let (input_price, output_price, read_price, explicit_write_price) =
+        match custom_pricing_for_source(source_key, model) {
+            Some(custom) => (
+                custom.input_per_million,
+                custom.output_per_million,
+                custom
+                    .cache_read_per_million
+                    .unwrap_or(custom.input_per_million),
+                custom.cache_write_per_million,
+            ),
+            None => {
+                let estimate = metered_pricing_for_source(source_key, model)?;
+                let input_price = per_tok(estimate.input_price_per_mtok_micros?);
+                let output_price = per_tok(estimate.output_price_per_mtok_micros?);
+                let read_price = estimate
+                    .cache_read_price_per_mtok_micros
+                    .map(per_tok)
+                    .unwrap_or(input_price);
+                let explicit_write_price =
+                    crate::model_pricing::lookup_with_provenance(source_key, model)
+                        .and_then(|(cost, _)| cost.cache_write_usd_per_mtok);
+                (input_price, output_price, read_price, explicit_write_price)
+            }
+        };
     let anthropic = source_key.starts_with("claude");
     let openai = source_key.starts_with("openai:");
     let split = anthropic || (!openai && (cache_creation > 0 || cache_read > input));
@@ -283,21 +397,30 @@ pub fn metered_usage_cost_usd(
             .saturating_sub(cache_read)
             .saturating_sub(cache_creation)
     };
-    let write_multiplier = if anthropic {
-        if super::anthropic::is_cache_ttl_1h() {
-            2.0
-        } else {
-            1.25
+    // An explicit cache-write price (user pricing or the models.dev
+    // catalog) is used directly; the provider-family multiplier is only a
+    // fallback estimate when no explicit price exists.
+    let write_price = match explicit_write_price {
+        Some(price) => price,
+        None => {
+            let write_multiplier = if anthropic {
+                if super::anthropic::is_cache_ttl_1h() {
+                    2.0
+                } else {
+                    1.25
+                }
+            } else if openai {
+                1.25
+            } else {
+                1.0
+            };
+            input_price * write_multiplier
         }
-    } else if openai {
-        1.25
-    } else {
-        1.0
     };
     let cost = fresh as f64 * input_price
         + output as f64 * output_price
         + cache_read as f64 * read_price
-        + cache_creation as f64 * input_price * write_multiplier;
+        + cache_creation as f64 * write_price;
     cost.is_finite().then_some(cost)
 }
 
@@ -584,6 +707,142 @@ mod tests {
                 metered_pricing_for_source("openai-compatible:deepseek", "unknown-model").is_none()
             );
 
+            crate::model_pricing::clear_memory_cache_for_tests();
+        });
+    }
+
+    #[test]
+    fn custom_pricing_lookup_matches_exact_bare_and_wildcard() {
+        use crate::config::{CustomModelPricing, NamedProviderConfig};
+        use std::collections::BTreeMap;
+        let pricing = |input: f64, output: f64| CustomModelPricing {
+            input_per_million: input,
+            output_per_million: output,
+            cache_read_per_million: Some(input / 10.0),
+            cache_write_per_million: Some(input + 0.5),
+        };
+        let mut providers: BTreeMap<String, NamedProviderConfig> = BTreeMap::new();
+        let mut named = NamedProviderConfig::default();
+        named
+            .pricing
+            .insert("qwen3-max".to_string(), pricing(2.0, 8.0));
+        named
+            .pricing
+            .insert("deepseek/deepseek-v4".to_string(), pricing(0.2, 0.4));
+        named.pricing.insert("*".to_string(), pricing(3.0, 9.0));
+        providers.insert("magpie".to_string(), named);
+
+        // Exact model under the compat source key.
+        let hit = custom_pricing_in_providers(&providers, "openai-compatible:magpie", "qwen3-max")
+            .expect("exact hit");
+        assert_eq!(hit.input_per_million, 2.0);
+        assert_eq!(hit.cache_write_per_million, Some(2.5));
+        // Bare model id matches a prefixed pricing key, and vice versa.
+        let hit =
+            custom_pricing_in_providers(&providers, "magpie", "deepseek-v4").expect("bare hit");
+        assert_eq!(hit.input_per_million, 0.2);
+        let hit = custom_pricing_in_providers(&providers, "magpie", "vendor/qwen3-max")
+            .expect("prefixed model hit");
+        assert_eq!(hit.output_per_million, 8.0);
+        // Unlisted model falls back to the "*" default key.
+        let hit =
+            custom_pricing_in_providers(&providers, "openai-compatible:magpie", "other-model")
+                .expect("wildcard hit");
+        assert_eq!(hit.input_per_million, 3.0);
+        // A different provider has no configured pricing.
+        assert!(
+            custom_pricing_in_providers(&providers, "openai-compatible:other", "qwen3-max")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn custom_local_relay_pricing_wins_and_uses_explicit_cache_write() {
+        with_clean_provider_test_env(|| {
+            let config_dir = crate::storage::jcode_dir().expect("jcode dir");
+            std::fs::create_dir_all(&config_dir).expect("create config dir");
+            std::fs::write(
+                config_dir.join("config.toml"),
+                r#"
+[providers.magpie]
+base_url = "http://127.0.0.1:9999/v1"
+api_key = "test-key"
+
+[providers.magpie.pricing."qwen3-max"]
+input_per_million = 2.0
+output_per_million = 8.0
+cache_read_per_million = 0.5
+cache_write_per_million = 2.5
+
+[providers.magpie.pricing."*"]
+input_per_million = 3.0
+output_per_million = 9.0
+"#,
+            )
+            .expect("write config");
+
+            // Even though magpie runs on loopback, the explicit pricing
+            // table prices the route (estimator path)...
+            let estimate = metered_pricing_for_source("openai-compatible:magpie", "qwen3-max")
+                .expect("priced");
+            assert_eq!(estimate.input_price_per_mtok_micros, Some(2_000_000));
+            assert_eq!(estimate.output_price_per_mtok_micros, Some(8_000_000));
+            assert_eq!(estimate.cache_read_price_per_mtok_micros, Some(500_000));
+
+            // ...and the metered cost uses the explicit cache-write price
+            // (2.5/MTok) instead of input x 1.0 (2.0/MTok).
+            // split accounting: fresh 1M*2 + out 0.1M*8 + read 0.5M*0.5 + write 0.5M*2.5
+            let cost = metered_usage_cost_usd(
+                "openai-compatible:magpie",
+                "qwen3-max",
+                1_000_000,
+                100_000,
+                500_000,
+                500_000,
+            )
+            .expect("cost");
+            assert!((cost - (2.0 + 0.8 + 0.25 + 1.25)).abs() < 1e-9, "{cost}");
+
+            // The "*" default prices unlisted models on the same relay.
+            let wildcard = metered_usage_cost_usd(
+                "openai-compatible:magpie",
+                "unlisted-model",
+                1_000_000,
+                0,
+                0,
+                0,
+            )
+            .expect("wildcard cost");
+            assert!((wildcard - 3.0).abs() < 1e-9, "{wildcard}");
+        });
+    }
+
+    #[test]
+    fn metered_usage_uses_explicit_models_dev_cache_write_price() {
+        with_clean_provider_test_env(|| {
+            crate::model_pricing::clear_memory_cache_for_tests();
+            crate::model_pricing::save_test_cache(&[(
+                "deepseek",
+                "deepseek-v4-flash",
+                crate::model_pricing::ModelCost {
+                    input_usd_per_mtok: 0.14,
+                    output_usd_per_mtok: 0.28,
+                    cache_read_usd_per_mtok: None,
+                    cache_write_usd_per_mtok: Some(0.5),
+                },
+            )]);
+            // 1M cache-write tokens at the explicit $0.50/MTok catalog price,
+            // not the old input x 1.0 fallback ($0.14/MTok).
+            let cost = metered_usage_cost_usd(
+                "openai-compatible:deepseek",
+                "deepseek-v4-flash",
+                0,
+                0,
+                0,
+                1_000_000,
+            )
+            .expect("priced");
+            assert!((cost - 0.5).abs() < 1e-9, "{cost}");
             crate::model_pricing::clear_memory_cache_for_tests();
         });
     }

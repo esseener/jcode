@@ -48,7 +48,7 @@ use jcode_provider_core::FailoverDecision;
 use registry::ProviderRegistry;
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex, RwLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 pub use account_failover::{has_alternate_account_in_pool, has_eligible_alternate_account};
 pub use catalog_routes::{
@@ -98,6 +98,106 @@ pub(crate) use routing::{
 /// [`Provider::complete_simple`] path. `Server::new` registers the active
 /// provider here at startup.
 static ACTIVE_PROVIDER: RwLock<Option<Arc<dyn Provider>>> = RwLock::new(None);
+
+/// Per-`(gateway account, model)` cooldown state for relay model-level
+/// rate limiting. OpenRouter and OpenAI-compatible gateways multiplex many
+/// independent upstream models behind one slot, so a single model's 429
+/// must cool down only that model — never the whole gateway. Gateway-level
+/// failures (5xx, connection errors) keep using the global
+/// `record_provider_unavailable_for_account` path instead.
+#[derive(Debug, Clone)]
+struct RelayModelCooldown {
+    strikes: u32,
+    until: Instant,
+}
+
+static RELAY_MODEL_COOLDOWNS: LazyLock<Mutex<HashMap<(String, String), RelayModelCooldown>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Exponential backoff for successive model-level 429s on the same
+/// `(account, model)`: 30s -> 60s -> 120s -> 240s, capped at 300s.
+/// `strikes` is the 1-based count of recorded failures.
+pub(crate) fn relay_model_cooldown_duration(strikes: u32) -> Duration {
+    const BACKOFF_SECS: [u64; 5] = [30, 60, 120, 240, 300];
+    let index = strikes.saturating_sub(1).min(4) as usize;
+    Duration::from_secs(BACKOFF_SECS[index])
+}
+
+/// Record a model-level 429 against `(account_key, model)` and return the
+/// cooldown now in effect. Strikes accumulate until the entry is cleared
+/// (on success, or on an explicit model switch away from the old model).
+pub(crate) fn record_relay_model_rate_limit(account_key: &str, model: &str) -> Duration {
+    let model = model.trim();
+    if account_key.trim().is_empty() || model.is_empty() {
+        return Duration::ZERO;
+    }
+    let mut cooldowns = RELAY_MODEL_COOLDOWNS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let entry = cooldowns
+        .entry((account_key.to_string(), model.to_string()))
+        .or_insert(RelayModelCooldown {
+            strikes: 0,
+            until: Instant::now(),
+        });
+    entry.strikes = entry.strikes.saturating_add(1);
+    let duration = relay_model_cooldown_duration(entry.strikes);
+    entry.until = Instant::now() + duration;
+    duration
+}
+
+/// Remaining cooldown for `(account_key, model)`, if it is still cooling
+/// down. Expired entries are evicted lazily.
+pub(crate) fn relay_model_cooldown_remaining(account_key: &str, model: &str) -> Option<Duration> {
+    let key = (account_key.to_string(), model.trim().to_string());
+    let mut cooldowns = RELAY_MODEL_COOLDOWNS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let entry = cooldowns.get(&key)?;
+    let remaining = entry.until.checked_duration_since(Instant::now());
+    match remaining {
+        Some(remaining) if !remaining.is_zero() => Some(remaining),
+        _ => {
+            cooldowns.remove(&key);
+            None
+        }
+    }
+}
+
+/// Clear exactly one `(account_key, model)` cooldown. Used after a
+/// successful request on that model and when `set_model` switches away
+/// from the old model — deliberately surgical so a manual model switch
+/// never wipes other models' cooldowns or the global gateway-unavailable
+/// marker (a genuinely down gateway stays marked).
+pub(crate) fn clear_relay_model_cooldown(account_key: &str, model: &str) {
+    let model = model.trim();
+    if account_key.trim().is_empty() || model.is_empty() {
+        return;
+    }
+    if let Ok(mut cooldowns) = RELAY_MODEL_COOLDOWNS.lock() {
+        cooldowns.remove(&(account_key.to_string(), model.to_string()));
+    }
+}
+
+fn contains_independent_status_code(haystack: &str, code: &str) -> bool {
+    let bytes = haystack.as_bytes();
+    haystack.match_indices(code).any(|(start, _)| {
+        let before_ok = start == 0 || !bytes[start - 1].is_ascii_digit();
+        let end = start + code.len();
+        let after_ok = end == bytes.len() || !bytes[end].is_ascii_digit();
+        before_ok && after_ok
+    })
+}
+
+/// Whether an error reads as a model-level rate limit (HTTP 429, or a
+/// rate-limit message that names the model) as opposed to a gateway-level
+/// 5xx / connection failure. Only the former earns a per-model cooldown.
+pub(crate) fn error_is_relay_model_rate_limit(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    contains_independent_status_code(&lower, "429")
+        || ((lower.contains("rate limit") || lower.contains("rate_limit"))
+            && lower.contains("model"))
+}
 
 /// Pick the newest usable Bedrock flagship from `routes`, if it should replace
 /// the placeholder default. Pure so it can be tested without AWS.
@@ -587,6 +687,11 @@ impl MultiProvider {
                     let decision = Self::classify_failover_error(&err);
                     if decision.should_failover() {
                         let reason = Self::summarize_error(&err);
+                        if active == ActiveProvider::OpenRouter
+                            && error_is_relay_model_rate_limit(&err.to_string())
+                        {
+                            record_relay_model_rate_limit(key, &self.model());
+                        }
                         if decision.should_mark_provider_unavailable() {
                             models::record_provider_unavailable_for_account_label(
                                 key,
@@ -655,6 +760,31 @@ impl MultiProvider {
                 continue;
             }
 
+            // Relay model-level cooldown: skip only this (account, model)
+            // pair while its 429 backoff is still running. Other models on
+            // the same gateway remain reachable.
+            if candidate == ActiveProvider::OpenRouter {
+                let current_model = self.model();
+                if let Some(remaining) = relay_model_cooldown_remaining(key, &current_model) {
+                    let retry_after = remaining.as_secs().saturating_add(1);
+                    let reason = format!(
+                        "model `{current_model}` is rate-limited on this gateway; retry after {retry_after}s"
+                    );
+                    crate::logging::warn(&format!(
+                        "Failover{}: skipping {} model {} - {}",
+                        mode.log_suffix(),
+                        label,
+                        current_model,
+                        reason
+                    ));
+                    if candidate == active {
+                        failover_reason = Some(reason.clone());
+                    }
+                    notes.push(format!("{label}: {reason}"));
+                    continue;
+                }
+            }
+
             let cached_unavailability = provider_unavailability_detail_for_account(key);
             if let Some(reason) = cached_unavailability
                 .clone()
@@ -700,6 +830,9 @@ impl MultiProvider {
             match attempt {
                 Ok(stream) => {
                     models::clear_provider_unavailability_after_request(key, None, attempt_started);
+                    if candidate == ActiveProvider::OpenRouter {
+                        clear_relay_model_cooldown(key, &self.model());
+                    }
                     self.record_provider_activity(candidate);
                     if candidate != active {
                         self.set_active_provider(candidate);
@@ -742,6 +875,22 @@ impl MultiProvider {
                     ));
                     notes.push(format!("{}: {}", label, display_summary));
                     if decision.should_failover() {
+                        // Model-level 429 on a multiplexing gateway cools
+                        // down only that model; the gateway itself is not
+                        // marked unavailable (handled below for non-relay
+                        // candidates / non-429 failures).
+                        if candidate == ActiveProvider::OpenRouter
+                            && error_is_relay_model_rate_limit(&err.to_string())
+                        {
+                            let current_model = self.model();
+                            let cooldown = record_relay_model_rate_limit(key, &current_model);
+                            crate::logging::info(&format!(
+                                "Provider {} model {} rate-limited; cooling down for {}s (gateway not blacklisted)",
+                                label,
+                                current_model,
+                                cooldown.as_secs()
+                            ));
+                        }
                         if decision.should_mark_provider_unavailable()
                             && candidate != ActiveProvider::OpenRouter
                         {
@@ -1008,10 +1157,14 @@ impl MultiProvider {
                 provider
             }
         };
+        let previous_model = provider.model();
         provider.set_model(model)?;
         registry.set_active_compatible_profile(profile_name.to_string());
         self.set_active_provider(ActiveProvider::OpenRouter);
-        clear_provider_unavailable_for_account("openrouter");
+        // Precise cleanup: drop only the previous model's relay cooldown.
+        // The global gateway-unavailable marker is intentionally left
+        // alone so a genuinely down gateway stays marked.
+        clear_relay_model_cooldown("openrouter", &previous_model);
         Ok(())
     }
 
@@ -1202,8 +1355,10 @@ impl MultiProvider {
                 if let Some(active_profile) =
                     self.active_openai_compatible_profile_serving_model(model)
                 {
+                    let previous_model = active_profile.model();
                     active_profile.set_model(model)?;
                     self.set_active_provider(ActiveProvider::OpenRouter);
+                    clear_relay_model_cooldown("openrouter", &previous_model);
                     return Ok(());
                 }
 
@@ -1256,6 +1411,7 @@ impl MultiProvider {
                     };
                     (openrouter, false)
                 };
+                let previous_model = openrouter.model();
                 openrouter.set_model(model)?;
                 if install_openrouter {
                     *self
@@ -1265,6 +1421,7 @@ impl MultiProvider {
                 }
                 self.clear_active_openai_compatible_profile();
                 self.set_active_provider(ActiveProvider::OpenRouter);
+                clear_relay_model_cooldown("openrouter", &previous_model);
                 Ok(())
             }
         }
@@ -1312,10 +1469,11 @@ impl MultiProvider {
                 provider
             }
         };
+        let previous_model = provider.model();
         provider.set_model(model)?;
         registry.set_active_compatible_profile(profile_id);
         self.set_active_provider(ActiveProvider::OpenRouter);
-        clear_provider_unavailable_for_account("openrouter");
+        clear_relay_model_cooldown("openrouter", &previous_model);
         Ok(())
     }
 
@@ -2154,11 +2312,12 @@ impl Provider for MultiProvider {
                     external::instantiate_expected_external_provider(external::GROK_BUILD_RUNTIME)
                 })
                 .ok_or_else(|| anyhow!("Grok Build is not authenticated"))?;
+            let previous_model = provider.model();
             provider.set_model(target_model)?;
             registry.install_compatible_profile(GROK_BUILD_PROFILE_ID, provider);
             registry.set_active_compatible_profile(GROK_BUILD_PROFILE_ID);
             self.set_active_provider(ActiveProvider::OpenRouter);
-            clear_provider_unavailable_for_account("openrouter");
+            clear_relay_model_cooldown("openrouter", &previous_model);
             return Ok(());
         }
 

@@ -19,6 +19,12 @@ pub use wire::{CacheEvidence, RequestWire, WireDiagnostics, notice_tags};
 /// Misses smaller than this are noise (provider cache block granularity).
 pub const MIN_MISSED_TOKENS: u64 = 1_024;
 
+/// Cap for the proportional (~3%) tolerance floors. On very large contexts
+/// an uncapped `expected / 33` floor would quietly license arbitrarily large
+/// real losses (a 1M-token prefix would tolerate a ~30K-token drop), so the
+/// proportional allowance never exceeds this many tokens.
+pub const MAX_PROPORTIONAL_TOLERANCE_TOKENS: u64 = 8_192;
+
 /// OpenAI reports cache reads in 128-token blocks and routinely leaves the
 /// last ~1024 tokens of the previous request uncached, so a byte-identical
 /// append still shows a 1024-1300 token shortfall. Across ~34k verified
@@ -73,8 +79,40 @@ pub fn min_missed_tokens_for_provider(provider: &str) -> u64 {
 /// never cache up to the exact end of the previous request, so the shortfall
 /// against that boundary is a normal tail gap, not a loss. Explicit-breakpoint
 /// providers (Anthropic) cache exactly and keep the strict boundary check.
+///
+/// This is an explicit allowlist, matched case-insensitively by prefix or
+/// keyword anywhere in the provider identity (so `openai-compatible:deepseek`
+/// qualifies via both `openai` and `deepseek`). Providers that do not
+/// guarantee automatic prefix caching — Anthropic/Claude/Bedrock (explicit
+/// breakpoints) and transports like Copilot, Cursor, Antigravity, and ACP —
+/// deliberately stay off the list and keep the strict boundary check, as do
+/// arbitrary custom relay names that match no keyword.
 pub fn provider_caches_implicitly(provider: &str) -> bool {
-    !provider.trim().is_empty() && !provider_uses_explicit_cache_breakpoints(provider)
+    let provider = provider.trim().to_ascii_lowercase();
+    if provider.is_empty() || provider_uses_explicit_cache_breakpoints(&provider) {
+        return false;
+    }
+    const IMPLICIT_CACHE_KEYWORDS: &[&str] = &[
+        "openai",
+        "openrouter",
+        "deepseek",
+        "gemini",
+        "google",
+        "qwen",
+        "alibaba",
+        "dashscope",
+        "zai",
+        "z-ai",
+        "zhipu",
+        "moonshot",
+        "kimi",
+        "minimax",
+        "siliconflow",
+        "volcengine",
+    ];
+    IMPLICIT_CACHE_KEYWORDS
+        .iter()
+        .any(|keyword| provider.contains(keyword))
 }
 
 /// Clean tail gaps needed before the learned tolerance replaces the prior.
@@ -138,13 +176,15 @@ impl TailGapModel {
         let tol = self.tolerance(provider);
         // Automatic prefix caching leaves an uncached tail and block-aligned
         // reads jitter by ~1-3% on large contexts. Allow a proportional floor
-        // (~3% of the expected boundary) so a 98% hit rate is not a false miss.
-        let proportional_floor = expected / 33;
+        // (~3% of the expected boundary, capped) so a 98% hit rate is not a
+        // false miss without licensing unbounded losses on huge contexts.
+        let proportional_floor = (expected / 33).min(MAX_PROPORTIONAL_TOLERANCE_TOKENS);
         let effective_tol = tol.max(proportional_floor);
         if self.same_provider(provider)
             && let Some(prev) = self.prev_read
         {
-            let regression_floor = MIN_MISSED_TOKENS.max(prev / 33);
+            let regression_floor =
+                MIN_MISSED_TOKENS.max((prev / 33).min(MAX_PROPORTIONAL_TOLERANCE_TOKENS));
             if read.saturating_add(regression_floor) <= prev {
                 return true;
             }
@@ -164,7 +204,12 @@ impl TailGapModel {
                 self.gaps.pop_front();
             }
         }
-        self.prev_read = Some(read);
+        // A flagged (miss) round must not lower the regression baseline:
+        // its abnormally low read would make the next genuinely-regressed
+        // read look normal by comparison.
+        if !flagged {
+            self.prev_read = Some(read);
+        }
     }
 
     fn same_provider(&self, provider: &str) -> bool {

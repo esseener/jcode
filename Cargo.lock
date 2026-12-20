@@ -5056,6 +5056,7 @@ dependencies = [
  "jcode-tui-style",
  "ratatui 0.30.0",
  "serde_json",
+ "unicode-width 0.2.0",
 ]
 
 [[package]]
@@ -5108,6 +5109,7 @@ dependencies = [
  "ratatui 0.30.0",
  "serde",
  "serde_json",
+ "unicode-width 0.2.0",
 ]
 
 [[package]]

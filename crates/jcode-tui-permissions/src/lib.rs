@@ -3,7 +3,6 @@ use anyhow::Result;
 use chrono::Utc;
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use jcode_base::safety::{self, PermissionRequest, Urgency};
-use jcode_core::util::truncate_str;
 use jcode_tui_style::rgb;
 use ratatui::{
     Frame,
@@ -15,6 +14,13 @@ use ratatui::{
 use serde_json::{Map, Value};
 use std::io::IsTerminal;
 use std::time::Duration;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+
+/// Display columns a string occupies (CJK chars count as two), unlike
+/// byte length or char count.
+fn display_width(text: &str) -> usize {
+    UnicodeWidthStr::width(text)
+}
 
 struct PermissionsApp {
     requests: Vec<PermissionRequest>,
@@ -185,10 +191,9 @@ impl PermissionsApp {
 
             let action_text = format!(" [{}] {}", urgency_label, req.action);
 
-            let remaining = area
-                .width
-                .saturating_sub(action_text.len() as u16 + age.len() as u16 + 6);
-            let padding = " ".repeat(remaining as usize);
+            let fixed_width = display_width(&action_text) + display_width(&age) + 6;
+            let remaining = (area.width as usize).saturating_sub(fixed_width);
+            let padding = " ".repeat(remaining);
 
             lines.push(Line::from(vec![
                 Span::styled(
@@ -515,63 +520,75 @@ impl PermissionsApp {
         let mut terminal = jcode_tui_style::init_terminal()
             .map_err(|error| anyhow::anyhow!("failed to initialize terminal: {error}"))?;
 
+        // Only redraw when something changed: the initial frame, a key
+        // press, or a terminal resize. Poll timeouts no longer repaint.
+        let mut dirty = true;
         let result = loop {
-            terminal.draw(|frame| self.render(frame))?;
+            if dirty {
+                terminal.draw(|frame| self.render(frame))?;
+                dirty = false;
+            }
 
-            if event::poll(Duration::from_millis(100))?
-                && let Event::Key(key) = event::read()?
-            {
-                if key.kind != KeyEventKind::Press {
+            if !event::poll(Duration::from_millis(100))? {
+                continue;
+            }
+            match event::read()? {
+                Event::Resize(..) => {
+                    dirty = true;
                     continue;
                 }
+                Event::Key(key) if key.kind == KeyEventKind::Press => {
+                    dirty = true;
 
-                if self.done {
-                    break Ok(());
-                }
-
-                if let Some(ref mut text) = self.deny_input {
-                    match key.code {
-                        KeyCode::Enter => {
-                            let reason = if text.is_empty() {
-                                None
-                            } else {
-                                Some(text.clone())
-                            };
-                            self.deny_input = None;
-                            self.deny_selected(reason);
-                        }
-                        KeyCode::Esc => {
-                            self.deny_input = None;
-                        }
-                        KeyCode::Backspace => {
-                            text.pop();
-                        }
-                        KeyCode::Char(c) => {
-                            if key.modifiers.contains(KeyModifiers::CONTROL) && c == 'c' {
-                                break Ok(());
-                            }
-                            text.push(c);
-                        }
-                        _ => {}
-                    }
-                    continue;
-                }
-
-                match key.code {
-                    KeyCode::Char('q') | KeyCode::Esc => break Ok(()),
-                    KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    if self.done {
                         break Ok(());
                     }
-                    KeyCode::Up | KeyCode::Char('k') => self.previous(),
-                    KeyCode::Down | KeyCode::Char('j') => self.next(),
-                    KeyCode::Char('a') => self.approve_selected(),
-                    KeyCode::Char('d') => {
-                        self.deny_input = Some(String::new());
+
+                    if let Some(ref mut text) = self.deny_input {
+                        match key.code {
+                            KeyCode::Enter => {
+                                let reason = if text.is_empty() {
+                                    None
+                                } else {
+                                    Some(text.clone())
+                                };
+                                self.deny_input = None;
+                                self.deny_selected(reason);
+                            }
+                            KeyCode::Esc => {
+                                self.deny_input = None;
+                            }
+                            KeyCode::Backspace => {
+                                text.pop();
+                            }
+                            KeyCode::Char(c) => {
+                                if key.modifiers.contains(KeyModifiers::CONTROL) && c == 'c' {
+                                    break Ok(());
+                                }
+                                text.push(c);
+                            }
+                            _ => {}
+                        }
+                        continue;
                     }
-                    KeyCode::Char('A') => self.approve_all(),
-                    KeyCode::Char('D') => self.deny_all(),
-                    _ => {}
+
+                    match key.code {
+                        KeyCode::Char('q') | KeyCode::Esc => break Ok(()),
+                        KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                            break Ok(());
+                        }
+                        KeyCode::Up | KeyCode::Char('k') => self.previous(),
+                        KeyCode::Down | KeyCode::Char('j') => self.next(),
+                        KeyCode::Char('a') => self.approve_selected(),
+                        KeyCode::Char('d') => {
+                            self.deny_input = Some(String::new());
+                        }
+                        KeyCode::Char('A') => self.approve_all(),
+                        KeyCode::Char('D') => self.deny_all(),
+                        _ => {}
+                    }
                 }
+                _ => continue,
             }
         };
 
@@ -739,17 +756,26 @@ fn summarize_list(items: &[String], separator: &str, max_items: usize) -> String
     text
 }
 
+/// Wrap by display columns: wide (CJK) chars occupy two columns and are
+/// never split across lines.
 fn wrap_by_chars(text: &str, width: usize) -> Vec<String> {
     if text.is_empty() || width == 0 {
         return Vec::new();
     }
-    let chars: Vec<char> = text.chars().collect();
     let mut out = Vec::new();
-    let mut i = 0;
-    while i < chars.len() {
-        let end = (i + width).min(chars.len());
-        out.push(chars[i..end].iter().collect());
-        i = end;
+    let mut current = String::new();
+    let mut current_width = 0usize;
+    for ch in text.chars() {
+        let char_width = UnicodeWidthChar::width(ch).unwrap_or(0);
+        if current_width + char_width > width && !current.is_empty() {
+            out.push(std::mem::take(&mut current));
+            current_width = 0;
+        }
+        current.push(ch);
+        current_width += char_width;
+    }
+    if !current.is_empty() {
+        out.push(current);
     }
     out
 }
@@ -767,9 +793,9 @@ fn push_wrapped_field(
         return;
     }
 
-    let label_width = label.chars().count();
-    let first_width = area_width.saturating_sub(label_width as u16).max(1) as usize;
-    let continued_width = area_width.saturating_sub(1).max(1) as usize;
+    let label_width = display_width(label);
+    let first_width = (area_width as usize).saturating_sub(label_width).max(1);
+    let continued_width = (area_width as usize).saturating_sub(1).max(1);
 
     let mut chunks = wrap_by_chars(value, first_width);
     if chunks.is_empty() {
@@ -812,14 +838,29 @@ fn format_age(duration: chrono::Duration) -> String {
     }
 }
 
-fn truncate(s: &str, max_len: usize) -> String {
-    if s.len() <= max_len {
-        s.to_string()
-    } else if max_len > 3 {
-        format!("{}…", truncate_str(s, max_len - 1))
-    } else {
-        truncate_str(s, max_len).to_string()
+/// Truncate to a display-column budget, appending an ellipsis (itself one
+/// column) when the text does not fit. Wide chars straddling the budget
+/// are dropped whole rather than split.
+fn truncate(s: &str, max_width: usize) -> String {
+    if display_width(s) <= max_width {
+        return s.to_string();
     }
+    if max_width == 0 {
+        return String::new();
+    }
+    let budget = max_width.saturating_sub(1);
+    let mut out = String::new();
+    let mut used = 0usize;
+    for ch in s.chars() {
+        let char_width = UnicodeWidthChar::width(ch).unwrap_or(0);
+        if used + char_width > budget {
+            break;
+        }
+        out.push(ch);
+        used += char_width;
+    }
+    out.push('…');
+    out
 }
 
 pub fn run_permissions() -> Result<()> {
@@ -855,4 +896,62 @@ pub fn run_permissions() -> Result<()> {
 
     let app = PermissionsApp::new(requests);
     app.run()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wrap_by_chars_counts_cjk_as_two_columns() {
+        let chunks = wrap_by_chars("你好世界你好世界", 4);
+        assert_eq!(chunks.join(""), "你好世界你好世界");
+        assert!(
+            chunks.iter().all(|chunk| display_width(chunk) <= 4),
+            "wrapped chunks must fit 4 columns: {chunks:?}"
+        );
+        assert_eq!(chunks.len(), 4);
+    }
+
+    #[test]
+    fn wrap_by_chars_handles_mixed_width_text() {
+        let chunks = wrap_by_chars("ab你好cd世界ef", 4);
+        assert_eq!(chunks.join(""), "ab你好cd世界ef");
+        assert!(
+            chunks.iter().all(|chunk| display_width(chunk) <= 4),
+            "wrapped chunks must fit 4 columns: {chunks:?}"
+        );
+    }
+
+    #[test]
+    fn truncate_respects_display_width_for_mixed_text() {
+        let truncated = truncate("你好世界hello world", 7);
+        assert!(display_width(&truncated) <= 7, "got {truncated:?}");
+        assert!(truncated.ends_with('…'));
+        assert_eq!(truncate("短文本", 10), "短文本");
+        assert_eq!(truncate("abcdef", 3), "ab…");
+        assert_eq!(truncate("你好世界", 1), "…");
+        assert_eq!(truncate("你好世界", 0), "");
+    }
+
+    #[test]
+    fn wrapped_field_lines_fit_area_for_cjk_values() {
+        let mut lines: Vec<Line<'static>> = Vec::new();
+        push_wrapped_field(
+            &mut lines,
+            " 名称: ",
+            "这是一个很长的中文权限说明用于测试换行列宽是否超限",
+            12,
+            Style::default(),
+            Style::default(),
+        );
+        assert!(lines.len() > 1);
+        for line in &lines {
+            assert!(
+                display_width(&line.to_string()) <= 12,
+                "line exceeds area width: {:?}",
+                line.to_string()
+            );
+        }
+    }
 }

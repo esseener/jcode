@@ -43,6 +43,50 @@ pub const PAYLOAD_IMAGE_CHAR_BUDGET: usize = 12 * 1024 * 1024;
 /// Approximate chars per token for estimation
 pub const CHARS_PER_TOKEN: usize = 4;
 
+/// Whether `ch` is a CJK / fullwidth character that providers typically
+/// tokenize at roughly one token per character (rather than the ~4 ASCII
+/// chars per token the `len / 4` heuristic assumes).
+fn is_cjk_or_fullwidth(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{1100}'..='\u{11FF}'        // Hangul Jamo
+            | '\u{2E80}'..='\u{303F}'  // CJK radicals, ideographic description, CJK symbols
+            | '\u{3040}'..='\u{30FF}'  // Hiragana / Katakana
+            | '\u{3400}'..='\u{4DBF}'  // CJK Ext A
+            | '\u{4E00}'..='\u{9FFF}'  // CJK Unified Ideographs
+            | '\u{A960}'..='\u{A97F}'  // Hangul Jamo Ext-A
+            | '\u{AC00}'..='\u{D7AF}'  // Hangul syllables
+            | '\u{F900}'..='\u{FAFF}'  // CJK compatibility ideographs
+            | '\u{FF00}'..='\u{FF60}'  // Fullwidth forms
+            | '\u{20000}'..='\u{2FA1F}' // CJK Ext B and beyond
+    )
+}
+
+/// Weighted token units for `text`, in quarter-token units (divide by
+/// [`CHARS_PER_TOKEN`] for tokens): ASCII counts 1 unit per char (identical
+/// to the historical byte-length basis), CJK/fullwidth counts 4 units (~1
+/// token per char), and other non-ASCII counts 2 units (~0.5 token).
+pub fn weighted_token_units(text: &str) -> usize {
+    text.chars()
+        .map(|ch| {
+            if ch.is_ascii() {
+                1
+            } else if is_cjk_or_fullwidth(ch) {
+                CHARS_PER_TOKEN
+            } else {
+                CHARS_PER_TOKEN / 2
+            }
+        })
+        .sum()
+}
+
+/// CJK-aware token estimate for raw text. Pure ASCII text keeps the exact
+/// historical `len / 4` result; CJK-heavy (e.g. Chinese) text is no longer
+/// undercounted by ~25%.
+pub fn estimate_tokens(text: &str) -> usize {
+    weighted_token_units(text) / CHARS_PER_TOKEN
+}
+
 /// Approximate token cost charged for a single inline image.
 ///
 /// Image content blocks carry base64-encoded payloads that are often hundreds
@@ -333,30 +377,44 @@ pub fn message_char_count(msg: &Message) -> usize {
     content_char_count(&msg.content)
 }
 
+/// Weighted char-equivalents of `content` (see [`weighted_token_units`]):
+/// ASCII text contributes its byte length exactly as before, while
+/// CJK/fullwidth characters contribute 4 units per char so downstream
+/// `units / CHARS_PER_TOKEN` estimates stay honest for Chinese-heavy
+/// transcripts. Flat per-block surcharges keep their previous unit values.
 pub fn content_char_count(content: &[ContentBlock]) -> usize {
     content
         .iter()
         .map(|block| match block {
-            ContentBlock::Text { text, .. } => text.len(),
-            ContentBlock::Reasoning { text } => text.len(),
-            ContentBlock::ReasoningTrace { text } => text.len(),
+            ContentBlock::Text { text, .. } => weighted_token_units(text),
+            ContentBlock::Reasoning { text } => weighted_token_units(text),
+            ContentBlock::ReasoningTrace { text } => weighted_token_units(text),
             ContentBlock::AnthropicThinking {
                 thinking,
                 signature,
-            } => thinking.len() + signature.len(),
+            } => weighted_token_units(thinking) + weighted_token_units(signature),
             ContentBlock::OpenAIReasoning {
                 id,
                 summary,
                 encrypted_content,
                 status,
             } => {
-                id.len()
-                    + summary.iter().map(String::len).sum::<usize>()
-                    + encrypted_content.as_ref().map(String::len).unwrap_or(0)
-                    + status.as_ref().map(String::len).unwrap_or(0)
+                weighted_token_units(id)
+                    + summary
+                        .iter()
+                        .map(|s| weighted_token_units(s))
+                        .sum::<usize>()
+                    + encrypted_content
+                        .as_ref()
+                        .map(|s| weighted_token_units(s))
+                        .unwrap_or(0)
+                    + status
+                        .as_ref()
+                        .map(|s| weighted_token_units(s))
+                        .unwrap_or(0)
             }
-            ContentBlock::ToolUse { input, .. } => input.to_string().len() + 50,
-            ContentBlock::ToolResult { content, .. } => content.len() + 20,
+            ContentBlock::ToolUse { input, .. } => weighted_token_units(&input.to_string()) + 50,
+            ContentBlock::ToolResult { content, .. } => weighted_token_units(content) + 20,
             // Charge a flat token cost for images instead of the raw base64
             // payload length. See IMAGE_TOKEN_COST: counting base64 length here
             // overestimates context by ~100x and triggers spurious repeated
@@ -367,10 +425,10 @@ pub fn content_char_count(content: &[ContentBlock]) -> usize {
             ContentBlock::OpenAICompaction { .. } => OPENAI_COMPACTION_TOKEN_COST * CHARS_PER_TOKEN,
             // The provider expands a reference into the full definition, but
             // that definition is already accounted for by the tool catalog.
-            ContentBlock::ToolReference { tool_name, .. } => tool_name.len() + 20,
+            ContentBlock::ToolReference { tool_name, .. } => weighted_token_units(tool_name) + 20,
             // Search results are billed as input tokens on replay; the raw JSON
             // (mostly encrypted page content) is a reasonable size proxy.
-            ContentBlock::ProviderNative { item, .. } => item.to_string().len(),
+            ContentBlock::ProviderNative { item, .. } => weighted_token_units(&item.to_string()),
         })
         .sum()
 }
@@ -380,7 +438,7 @@ pub fn summary_payload_char_count(summary: &Summary) -> usize {
         .openai_encrypted_content
         .as_ref()
         .map(|_| OPENAI_COMPACTION_TOKEN_COST * CHARS_PER_TOKEN)
-        .unwrap_or_else(|| summary.text.len())
+        .unwrap_or_else(|| weighted_token_units(&summary.text))
 }
 
 pub fn estimate_compaction_tokens(

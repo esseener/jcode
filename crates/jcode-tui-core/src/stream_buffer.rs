@@ -76,7 +76,18 @@ pub enum StreamOp {
 /// One queued backlog entry.
 #[derive(Debug)]
 enum QueuedOp {
-    Chunk { kind: StreamKind, text: String },
+    Chunk {
+        kind: StreamKind,
+        text: String,
+        /// Byte offset of the next undrained char in `text`. The drained
+        /// prefix is left in place (never shifted out) until the chunk is
+        /// fully consumed, so partial drains stay O(take) instead of the
+        /// O(n) memmove per frame that `replace_range(..end, "")` caused.
+        byte_offset: usize,
+        /// Chars not yet drained. Computed once when text is queued and
+        /// decremented per drain, instead of recounting the whole chunk.
+        remaining_chars: usize,
+    },
     CloseReasoning,
 }
 
@@ -211,7 +222,9 @@ impl StreamBuffer {
             .queue
             .iter()
             .map(|op| match op {
-                QueuedOp::Chunk { text, .. } => text.len(),
+                QueuedOp::Chunk {
+                    text, byte_offset, ..
+                } => text.len().saturating_sub(*byte_offset),
                 QueuedOp::CloseReasoning => 0,
             })
             .sum();
@@ -234,20 +247,26 @@ impl StreamBuffer {
     /// Append a chunk, coalescing with the previous queue entry when it has the
     /// same kind so the queue stays short under token-level feeds.
     fn push_chunk(&mut self, kind: StreamKind, text: &str) {
-        self.backlog_chars += text.chars().count();
-        self.jitter.record_arrival(kind, text.chars().count());
+        let char_count = text.chars().count();
+        self.backlog_chars += char_count;
+        self.jitter.record_arrival(kind, char_count);
         if let Some(QueuedOp::Chunk {
             kind: last_kind,
             text: last_text,
+            byte_offset: _,
+            remaining_chars: last_remaining,
         }) = self.queue.back_mut()
             && *last_kind == kind
         {
             last_text.push_str(text);
+            *last_remaining += char_count;
             return;
         }
         self.queue.push_back(QueuedOp::Chunk {
             kind,
             text: text.to_string(),
+            byte_offset: 0,
+            remaining_chars: char_count,
         });
     }
 
@@ -309,7 +328,12 @@ impl StreamBuffer {
                     self.queue.pop_front();
                     ops.push(StreamOp::CloseReasoning);
                 }
-                Some(QueuedOp::Chunk { kind, text }) => {
+                Some(QueuedOp::Chunk {
+                    kind,
+                    text,
+                    byte_offset,
+                    remaining_chars,
+                }) => {
                     if char_count == 0 {
                         if drain_all_markers {
                             // flush() always passes the full backlog as budget,
@@ -319,22 +343,35 @@ impl StreamBuffer {
                         break;
                     }
                     let kind = *kind;
-                    let available = text.chars().count();
+                    let available = *remaining_chars;
+                    if available == 0 {
+                        self.queue.pop_front();
+                        continue;
+                    }
                     let take = char_count.min(available);
                     let chunk = if take == available {
-                        let QueuedOp::Chunk { text, .. } = self.queue.pop_front().expect("front")
+                        let QueuedOp::Chunk {
+                            text, byte_offset, ..
+                        } = self.queue.pop_front().expect("front")
                         else {
                             unreachable!()
                         };
-                        text
+                        if byte_offset == 0 {
+                            text
+                        } else {
+                            text[byte_offset..].to_string()
+                        }
                     } else {
                         let end = text
+                            .get(*byte_offset..)
+                            .expect("byte_offset on a char boundary")
                             .char_indices()
                             .nth(take)
-                            .map(|(idx, _)| idx)
+                            .map(|(idx, _)| *byte_offset + idx)
                             .unwrap_or(text.len());
-                        let chunk = text[..end].to_string();
-                        text.replace_range(..end, "");
+                        let chunk = text[*byte_offset..end].to_string();
+                        *byte_offset = end;
+                        *remaining_chars -= take;
                         chunk
                     };
                     char_count -= take;
@@ -882,6 +919,54 @@ mod tests {
 
         let sizes = drain_frames(&mut buf, start, Duration::from_millis(16));
         assert_eq!(sizes.iter().sum::<usize>(), 40);
+    }
+
+    #[test]
+    fn partial_drains_preserve_multibyte_text_exactly() {
+        let original = "你好世界这是一个测试abc你好世界";
+        let mut buf = StreamBuffer::new();
+        buf.push_chunk(StreamKind::Text, original);
+        let mut reassembled = String::new();
+        let mut steps = 0usize;
+        loop {
+            let ops = buf.drain_ops(2, false);
+            if ops.is_empty() {
+                break;
+            }
+            for op in &ops {
+                match op {
+                    StreamOp::Text(text) => {
+                        assert!(
+                            text.chars().count() <= 2,
+                            "step leaked extra chars: {text:?}"
+                        );
+                        reassembled.push_str(text);
+                    }
+                    other => panic!("unexpected op during drain: {other:?}"),
+                }
+            }
+            steps += 1;
+            assert!(steps < 100, "partial drains did not converge");
+        }
+        assert_eq!(reassembled, original);
+        assert!(buf.is_empty());
+        assert_eq!(buf.backlog_chars, 0);
+    }
+
+    #[test]
+    fn coalescing_after_partial_drain_appends_after_cursor() {
+        let mut buf = StreamBuffer::new();
+        buf.push_chunk(StreamKind::Reasoning, "你好世界");
+        let first = buf.drain_ops(1, false);
+        assert_eq!(first, vec![StreamOp::Reasoning("你".to_string())]);
+        buf.push_chunk(StreamKind::Reasoning, "朋友们abc");
+        assert_eq!(buf.backlog_chars, 9);
+        let rest = buf.flush();
+        assert_eq!(
+            rest,
+            vec![StreamOp::Reasoning("好世界朋友们abc".to_string())]
+        );
+        assert!(buf.is_empty());
     }
 
     #[test]

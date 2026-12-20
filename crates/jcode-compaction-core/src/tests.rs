@@ -710,3 +710,55 @@ fn emergency_summary_distinguishes_provider_rejection_below_local_budget() {
     let above = build_emergency_summary_text(None, 12, 210_000, 200_000, &[]);
     assert!(above.contains("~210k tokens which exceeded the 200k limit."));
 }
+
+#[test]
+fn estimate_tokens_pure_ascii_matches_len_div_4() {
+    for text in [
+        "",
+        "a",
+        "abcd",
+        "hello world, this is plain English text 123!",
+    ] {
+        assert_eq!(estimate_tokens(text), text.len() / 4, "{text:?}");
+    }
+    assert_eq!(estimate_tokens(&"x".repeat(400)), 100);
+}
+
+#[test]
+fn estimate_tokens_pure_chinese_counts_about_one_per_char() {
+    let text = "中".repeat(100);
+    assert_eq!(estimate_tokens(&text), 100);
+    // The old byte-based heuristic undercounted Chinese by ~25% (300/4=75).
+    assert!(estimate_tokens(&text) > text.len() / 4);
+}
+
+#[test]
+fn estimate_tokens_mixed_cjk_and_ascii_weights_both() {
+    // 8 ASCII chars (2 tokens) + 4 CJK chars (4 tokens) = 6 tokens.
+    assert_eq!(estimate_tokens("abcd1234中文中文"), 6);
+    // Fullwidth Latin forms count like CJK: 4 chars = 4 tokens.
+    assert_eq!(estimate_tokens("ＡＢＣＤ"), 4);
+}
+
+#[test]
+fn estimate_tokens_other_non_ascii_counts_half() {
+    assert_eq!(estimate_tokens(&"é".repeat(100)), 50);
+}
+
+#[test]
+fn chinese_message_flows_through_compaction_token_estimate() {
+    let msg = Message::user(&"中".repeat(400));
+    assert_eq!(message_char_count(&msg), 400 * CHARS_PER_TOKEN);
+    // Small budget: no system overhead, so tokens are exactly the weighted units / 4.
+    assert_eq!(
+        estimate_compaction_tokens(None, message_char_count(&msg), 1000),
+        400
+    );
+    // ASCII messages are unaffected by the weighting.
+    let ascii_msg = Message::user(&"a".repeat(400));
+    assert_eq!(message_char_count(&ascii_msg), 400);
+    assert_eq!(
+        estimate_compaction_tokens(None, message_char_count(&ascii_msg), 1000),
+        100
+    );
+}

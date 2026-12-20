@@ -106,10 +106,13 @@ fn save_cache(cache: PricingCache) -> Arc<PricingCache> {
 /// Translate a jcode provider key (runtime key, activity source key, or
 /// compatible-profile id) to the models.dev provider id.
 pub fn models_dev_provider_id(jcode_provider: &str) -> Option<&'static str> {
-    let key = jcode_provider
+    let key_owned = jcode_provider
         .trim()
         .strip_prefix("openai-compatible:")
-        .unwrap_or_else(|| jcode_provider.trim());
+        .unwrap_or_else(|| jcode_provider.trim())
+        .trim()
+        .to_ascii_lowercase();
+    let key = key_owned.as_str();
     Some(match key {
         "anthropic" | "claude" | "claude:api-key" | "anthropic-api" => "anthropic",
         "openai" | "openai:api-key" | "openai-api" => "openai",
@@ -117,14 +120,14 @@ pub fn models_dev_provider_id(jcode_provider: &str) -> Option<&'static str> {
         "opencode" => "opencode",
         "opencode-go" => "opencode-go",
         "deepseek" => "deepseek",
-        "moonshotai" => "moonshotai",
-        "kimi" => "kimi-for-coding",
-        "zai" => "zai",
+        "moonshot" | "moonshotai" => "moonshotai",
+        "kimi" | "kimi-for-coding" => "kimi-for-coding",
+        "zai" | "z-ai" | "zhipu" | "zhipuai" | "glm" => "zai",
         "cerebras" => "cerebras",
         "groq" => "groq",
         "mistral" => "mistral",
         "xai" => "xai",
-        "minimax" => "minimax",
+        "minimax" | "minimax-cn" | "minimaxi" => "minimax",
         "togetherai" => "togetherai",
         "fireworks" => "fireworks-ai",
         "deepinfra" => "deepinfra",
@@ -135,10 +138,12 @@ pub fn models_dev_provider_id(jcode_provider: &str) -> Option<&'static str> {
         "huggingface" => "huggingface",
         "baseten" => "baseten",
         "chutes" => "chutes",
-        "nvidia-nim" => "nvidia",
+        "nvidia" | "nvidia-nim" => "nvidia",
         "302ai" => "302ai",
         "cortecs" => "cortecs",
-        "alibaba-coding-plan" => "alibaba",
+        "qwen" | "alibaba" | "dashscope" | "aliyun" | "alibaba-coding-plan" => "alibaba",
+        "siliconflow" | "siliconcloud" => "siliconflow",
+        "volcengine" | "ark" | "doubao" => "volcengine",
         "bedrock" => "amazon-bedrock",
         "azure-openai" | "azure" => "azure",
         "gemini" | "gemini-api" => "google",
@@ -1043,6 +1048,53 @@ mod tests {
         );
         assert_eq!(models_dev_provider_id("bedrock"), Some("amazon-bedrock"));
         assert_eq!(models_dev_provider_id("unknown-thing"), None);
+    }
+
+    #[test]
+    fn provider_key_mapping_covers_domestic_aliases() {
+        for alias in [
+            "qwen",
+            "alibaba",
+            "dashscope",
+            "aliyun",
+            "alibaba-coding-plan",
+        ] {
+            assert_eq!(models_dev_provider_id(alias), Some("alibaba"), "{alias}");
+            assert_eq!(
+                models_dev_provider_id(&format!("openai-compatible:{alias}")),
+                Some("alibaba"),
+                "{alias}"
+            );
+        }
+        for alias in ["minimax", "minimax-cn", "minimaxi", "MiniMax-CN"] {
+            assert_eq!(models_dev_provider_id(alias), Some("minimax"), "{alias}");
+        }
+        for alias in ["zai", "z-ai", "zhipu", "zhipuai", "glm"] {
+            assert_eq!(models_dev_provider_id(alias), Some("zai"), "{alias}");
+        }
+        for alias in ["moonshot", "moonshotai"] {
+            assert_eq!(models_dev_provider_id(alias), Some("moonshotai"), "{alias}");
+        }
+        for alias in ["kimi", "kimi-for-coding"] {
+            assert_eq!(
+                models_dev_provider_id(alias),
+                Some("kimi-for-coding"),
+                "{alias}"
+            );
+        }
+        for alias in ["nvidia", "nvidia-nim"] {
+            assert_eq!(models_dev_provider_id(alias), Some("nvidia"), "{alias}");
+        }
+        for alias in ["siliconflow", "siliconcloud"] {
+            assert_eq!(
+                models_dev_provider_id(alias),
+                Some("siliconflow"),
+                "{alias}"
+            );
+        }
+        for alias in ["volcengine", "ark", "doubao"] {
+            assert_eq!(models_dev_provider_id(alias), Some("volcengine"), "{alias}");
+        }
     }
 
     #[test]

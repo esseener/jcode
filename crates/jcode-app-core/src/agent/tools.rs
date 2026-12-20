@@ -1,32 +1,194 @@
 use crate::message::{ContentBlock, ToolCall};
 use crate::terminal_println as println;
 use crate::tool::ToolOutput;
+use std::hash::{Hash, Hasher};
+use std::io::Write;
+use std::path::{Path, PathBuf};
 
 pub(super) const MAX_TOOL_OUTPUT_CHARS_FOR_HISTORY: usize = 512 * 1024;
 
-pub(super) fn cap_tool_output_for_history(tool_name: &str, mut output: ToolOutput) -> ToolOutput {
-    if output.output.chars().count() <= MAX_TOOL_OUTPUT_CHARS_FOR_HISTORY {
-        return output;
-    }
+/// Outputs longer than this are spilled to disk (with head/tail preview kept
+/// inline) instead of being truncated in place. Override with
+/// `JCODE_TOOL_OUTPUT_SPILL_CHARS`; `0` disables spilling and falls back to
+/// the `MAX_TOOL_OUTPUT_CHARS_FOR_HISTORY` truncation.
+pub(super) const TOOL_OUTPUT_SPILL_THRESHOLD_CHARS: usize = 32 * 1024;
 
-    let original_chars = output.output.chars().count();
-    let kept = crate::util::truncate_str(&output.output, MAX_TOOL_OUTPUT_CHARS_FOR_HISTORY);
-    output.output = format!(
+const TOOL_OUTPUT_SPILL_PREVIEW_CHARS: usize = 4096;
+
+fn tool_output_spill_threshold() -> usize {
+    match std::env::var("JCODE_TOOL_OUTPUT_SPILL_CHARS") {
+        Ok(raw) => raw
+            .trim()
+            .parse::<usize>()
+            .unwrap_or(TOOL_OUTPUT_SPILL_THRESHOLD_CHARS),
+        Err(_) => TOOL_OUTPUT_SPILL_THRESHOLD_CHARS,
+    }
+}
+
+/// Directory spilled tool outputs land in. In test builds spilling through the
+/// `cap_*` entry points stays off unless the env override is set explicitly,
+/// so existing 512K-cap tests keep their historical behavior; production
+/// defaults to `~/.jcode/tool-outputs/`.
+fn default_tool_output_spill_dir() -> Option<PathBuf> {
+    if cfg!(test) && std::env::var_os("JCODE_TOOL_OUTPUT_SPILL_CHARS").is_none() {
+        return None;
+    }
+    crate::storage::jcode_dir()
+        .ok()
+        .map(|dir| dir.join("tool-outputs"))
+}
+
+fn sanitize_tool_name_for_spill(tool_name: &str) -> String {
+    let sanitized: String = tool_name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    let trimmed = sanitized.trim_matches('-');
+    if trimmed.is_empty() {
+        "tool".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn spill_short_hash(tool_name: &str, text: &str) -> String {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    tool_name.hash(&mut hasher);
+    text.len().hash(&mut hasher);
+    // Sample head/mid/tail bytes with zero heap allocation on huge logs.
+    let bytes = text.as_bytes();
+    let sample = 512usize;
+    bytes[..bytes.len().min(sample)].hash(&mut hasher);
+    let mid = bytes.len() / 2;
+    bytes[mid..(mid + sample).min(bytes.len())].hash(&mut hasher);
+    let tail_start = bytes.len().saturating_sub(sample);
+    bytes[tail_start..].hash(&mut hasher);
+    format!("{:08x}", hasher.finish() & 0xffff_ffff)
+}
+
+fn write_spilled_tool_output(
+    spill_dir: &Path,
+    tool_name: &str,
+    text: &str,
+) -> std::io::Result<PathBuf> {
+    std::fs::create_dir_all(spill_dir)?;
+    let timestamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let file_name = format!(
+        "{}-{}-{}.txt",
+        sanitize_tool_name_for_spill(tool_name),
+        timestamp,
+        spill_short_hash(tool_name, text)
+    );
+    let final_path = spill_dir.join(&file_name);
+    // Atomic-enough publish: write to a sibling temp file, flush, then rename.
+    let temp_path = spill_dir.join(format!(".{file_name}.tmp-{}", std::process::id()));
+    let result = (|| -> std::io::Result<()> {
+        let mut file = std::fs::File::create(&temp_path)?;
+        file.write_all(text.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&temp_path, &final_path)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temp_path);
+    }
+    result.map(|()| final_path)
+}
+
+fn head_chars(text: &str, max_chars: usize) -> &str {
+    match text.char_indices().nth(max_chars) {
+        Some((byte_index, _)) => &text[..byte_index],
+        None => text,
+    }
+}
+
+fn tail_chars(text: &str, max_chars: usize) -> &str {
+    let total = text.chars().count();
+    if total <= max_chars {
+        return text;
+    }
+    match text.char_indices().nth(total - max_chars) {
+        Some((byte_index, _)) => &text[byte_index..],
+        None => text,
+    }
+}
+
+/// Original 512K truncation, kept as the fallback when spilling is disabled
+/// (`spill_threshold == 0`), has no directory, or the write fails.
+fn cap_tool_output_text(tool_name: &str, text: &str) -> String {
+    let original_chars = text.chars().count();
+    if original_chars <= MAX_TOOL_OUTPUT_CHARS_FOR_HISTORY {
+        return text.to_string();
+    }
+    let kept = crate::util::truncate_str(text, MAX_TOOL_OUTPUT_CHARS_FOR_HISTORY);
+    format!(
         "{}\n\n[Tool output truncated by jcode: tool `{}` produced {} chars; kept first {} chars to protect the remote protocol, session history, and prompt cache. Redirect large logs to a file and read targeted sections.]",
         kept, tool_name, original_chars, MAX_TOOL_OUTPUT_CHARS_FOR_HISTORY,
+    )
+}
+
+/// Spill oversized tool output to `spill_dir` and keep head/tail previews
+/// inline; otherwise defer to the original 512K cap.
+pub(crate) fn spill_or_cap_tool_output_with_dir(
+    spill_dir: Option<&Path>,
+    tool_name: &str,
+    text: &str,
+    spill_threshold: usize,
+) -> String {
+    let total_chars = text.chars().count();
+    if spill_threshold == 0 || total_chars <= spill_threshold {
+        return cap_tool_output_text(tool_name, text);
+    }
+    let Some(spill_dir) = spill_dir else {
+        return cap_tool_output_text(tool_name, text);
+    };
+    match write_spilled_tool_output(spill_dir, tool_name, text) {
+        Ok(path) => {
+            let preview_chars = TOOL_OUTPUT_SPILL_PREVIEW_CHARS.min(total_chars / 2);
+            let head = head_chars(text, preview_chars);
+            let tail = tail_chars(text, preview_chars);
+            let omitted = total_chars.saturating_sub(head.chars().count() + tail.chars().count());
+            format!(
+                "{}\n\n...[omitted {} chars; full output saved to {} ({} bytes). Use read tool with offset/limit to inspect targeted sections]...\n\n{}",
+                head,
+                omitted,
+                path.display(),
+                text.len(),
+                tail,
+            )
+        }
+        Err(_) => cap_tool_output_text(tool_name, text),
+    }
+}
+
+pub(super) fn cap_tool_output_for_history(tool_name: &str, mut output: ToolOutput) -> ToolOutput {
+    let spill_dir = default_tool_output_spill_dir();
+    output.output = spill_or_cap_tool_output_with_dir(
+        spill_dir.as_deref(),
+        tool_name,
+        &output.output,
+        tool_output_spill_threshold(),
     );
     output
 }
 
 pub(super) fn cap_sdk_tool_content_for_history(tool_name: &str, content: String) -> String {
-    if content.chars().count() <= MAX_TOOL_OUTPUT_CHARS_FOR_HISTORY {
-        return content;
-    }
-    let original_chars = content.chars().count();
-    let kept = crate::util::truncate_str(&content, MAX_TOOL_OUTPUT_CHARS_FOR_HISTORY);
-    format!(
-        "{}\n\n[Tool output truncated by jcode: tool `{}` produced {} chars; kept first {} chars to protect the remote protocol, session history, and prompt cache. Redirect large logs to a file and read targeted sections.]",
-        kept, tool_name, original_chars, MAX_TOOL_OUTPUT_CHARS_FOR_HISTORY,
+    let spill_dir = default_tool_output_spill_dir();
+    spill_or_cap_tool_output_with_dir(
+        spill_dir.as_deref(),
+        tool_name,
+        &content,
+        tool_output_spill_threshold(),
     )
 }
 
@@ -231,6 +393,118 @@ mod tests {
         );
         assert!(capped.contains("Tool output truncated by jcode"));
         assert!(capped.contains("tool `custom` produced"));
+    }
+
+    #[test]
+    fn spill_writes_full_output_and_keeps_head_and_tail() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        // Distinct head/marker/tail exceeding the 32K default spill threshold.
+        let text = format!("HEAD{}", "a".repeat(20_000));
+        let text = format!("{text}MIDDLE{}", "b".repeat(20_000));
+        let text = format!("{text}TAIL");
+        let total_chars = text.chars().count();
+        let result = spill_or_cap_tool_output_with_dir(
+            Some(dir.path()),
+            "bash",
+            &text,
+            TOOL_OUTPUT_SPILL_THRESHOLD_CHARS,
+        );
+        assert!(
+            result.starts_with("HEAD"),
+            "head preview kept: {:.40}",
+            result
+        );
+        assert!(result.ends_with("TAIL"), "tail preview kept");
+        assert!(result.contains("full output saved to"), "{result:.120}");
+        assert!(
+            result.contains("Use read tool with offset/limit"),
+            "{result:.200}"
+        );
+        assert!(!result.contains("MIDDLE"), "middle must be omitted inline");
+        let omitted_expected = total_chars - 2 * TOOL_OUTPUT_SPILL_PREVIEW_CHARS;
+        assert!(
+            result.contains(&format!("[omitted {omitted_expected} chars;")),
+            "omitted count {omitted_expected} in: {:.200}",
+            result
+        );
+        // The saved file holds the complete original output.
+        let saved: Vec<_> = std::fs::read_dir(dir.path()).expect("read_dir").collect();
+        assert_eq!(saved.len(), 1);
+        let saved_path = saved[0].as_ref().expect("entry").path();
+        assert!(result.contains(&saved_path.display().to_string()));
+        assert_eq!(
+            std::fs::read_to_string(&saved_path).expect("read saved"),
+            text
+        );
+        assert!(
+            saved_path
+                .file_name()
+                .expect("name")
+                .to_string_lossy()
+                .starts_with("bash-"),
+            "spill file named after tool: {}",
+            saved_path.display()
+        );
+    }
+
+    #[test]
+    fn spill_disabled_threshold_zero_falls_back_to_cap() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let text = "x".repeat(MAX_TOOL_OUTPUT_CHARS_FOR_HISTORY + 10);
+        let result = spill_or_cap_tool_output_with_dir(Some(dir.path()), "bash", &text, 0);
+        assert!(result.contains("Tool output truncated by jcode"));
+        assert_eq!(
+            std::fs::read_dir(dir.path()).expect("read_dir").count(),
+            0,
+            "disabled spill must not write files"
+        );
+    }
+
+    #[test]
+    fn spill_below_threshold_and_missing_dir_fall_back_to_cap() {
+        let small = spill_or_cap_tool_output_with_dir(
+            None,
+            "bash",
+            "short output",
+            TOOL_OUTPUT_SPILL_THRESHOLD_CHARS,
+        );
+        assert_eq!(small, "short output");
+        // Over the 32K spill threshold but under the 512K cap, with no spill
+        // dir available: content is preserved verbatim (cap is a no-op here).
+        let medium = "m".repeat(64 * 1024);
+        let result = spill_or_cap_tool_output_with_dir(
+            None,
+            "bash",
+            &medium,
+            TOOL_OUTPUT_SPILL_THRESHOLD_CHARS,
+        );
+        assert_eq!(result, medium);
+        // Over both thresholds with no dir: classic truncation notice.
+        let huge = "h".repeat(MAX_TOOL_OUTPUT_CHARS_FOR_HISTORY + 1);
+        let result = spill_or_cap_tool_output_with_dir(
+            None,
+            "bash",
+            &huge,
+            TOOL_OUTPUT_SPILL_THRESHOLD_CHARS,
+        );
+        assert!(result.contains("Tool output truncated by jcode"));
+    }
+
+    #[test]
+    fn spill_write_failure_falls_back_to_cap() {
+        // A spill path whose parent is a regular file cannot be created.
+        let dir = tempfile::tempdir().expect("tempdir");
+        let blocker = dir.path().join("blocker");
+        std::fs::write(&blocker, b"x").expect("write blocker");
+        let impossible = blocker.join("tool-outputs");
+        let text = "z".repeat(MAX_TOOL_OUTPUT_CHARS_FOR_HISTORY + 10);
+        let result = spill_or_cap_tool_output_with_dir(
+            Some(&impossible),
+            "bash",
+            &text,
+            TOOL_OUTPUT_SPILL_THRESHOLD_CHARS,
+        );
+        assert!(result.contains("Tool output truncated by jcode"));
     }
 }
 

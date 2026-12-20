@@ -331,7 +331,10 @@ fn openai_real_loss_is_still_reported() {
 
 fn gemini_route() -> RequestRoute {
     RequestRoute {
-        provider: "Antigravity".into(),
+        // Whitelisted implicit-cache identity: the tail-gap replay below
+        // exercises the implicit model, which Antigravity (off-allowlist)
+        // no longer participates in.
+        provider: "gemini".into(),
         model: "gemini-4-neon-low".into(),
         upstream_provider: None,
         account: None,
@@ -435,7 +438,6 @@ fn noise_floor_is_provider_specific() {
 #[test]
 fn custom_relay_provider_classification() {
     for provider in [
-        "magpie",
         "deepseek",
         "openrouter",
         "openai-compatible",
@@ -443,10 +445,19 @@ fn custom_relay_provider_classification() {
         "openai",
         "openai-oauth",
         "openai-api",
-        "antigravity",
         "gemini",
     ] {
         assert!(provider_caches_implicitly(provider), "{provider}");
+        assert!(
+            !provider_uses_explicit_cache_breakpoints(provider),
+            "{provider}"
+        );
+    }
+    // Off-allowlist transports keep the strict boundary check (they are not
+    // explicit-breakpoint providers either, so only the whitelist excludes
+    // them from implicit tail-gap tolerance).
+    for provider in ["magpie", "antigravity", "copilot", "cursor", "acp"] {
+        assert!(!provider_caches_implicitly(provider), "{provider}");
         assert!(
             !provider_uses_explicit_cache_breakpoints(provider),
             "{provider}"
@@ -480,9 +491,11 @@ fn custom_relay_provider_classification() {
     }
 }
 
-fn magpie_route() -> RequestRoute {
+fn relay_deepseek_route() -> RequestRoute {
     RequestRoute {
-        provider: "magpie".into(),
+        // The relay is only a transport; the implicit-cache identity is the
+        // upstream provider it serves (whitelisted), not the relay name.
+        provider: "deepseek".into(),
         model: "a6/deepseek-v4.1-flash-1214".into(),
         upstream_provider: None,
         account: None,
@@ -507,7 +520,7 @@ fn custom_relay_deepseek_high_hit_rate_is_not_a_false_miss() {
     let mut signature = vec![10u64];
     for (i, &(reusable, read)) in CALLS.iter().enumerate() {
         signature.push(100 + i as u64);
-        monitor.begin_request(magpie_route(), sig(&signature));
+        monitor.begin_request(relay_deepseek_route(), sig(&signature));
         assert_eq!(
             monitor.finish_request(reusable, Some(read)),
             None,
@@ -519,16 +532,16 @@ fn custom_relay_deepseek_high_hit_rate_is_not_a_false_miss() {
 #[test]
 fn custom_relay_real_cache_drop_and_zero_read_are_still_reported() {
     let mut monitor = KvCacheMonitor::new();
-    monitor.begin_request(magpie_route(), sig(&[10]));
+    monitor.begin_request(relay_deepseek_route(), sig(&[10]));
     assert_eq!(monitor.finish_request(280_000, Some(280_000)), None);
-    monitor.begin_request(magpie_route(), sig(&[10, 11]));
+    monitor.begin_request(relay_deepseek_route(), sig(&[10, 11]));
     let miss = monitor
         .finish_request(281_000, Some(150_000))
         .expect("53% hit rate is a real drop");
     assert_eq!(miss.reason, MissReason::LowRead);
     assert_eq!(miss.missed_tokens, 130_000);
 
-    monitor.begin_request(magpie_route(), sig(&[10, 11, 12]));
+    monitor.begin_request(relay_deepseek_route(), sig(&[10, 11, 12]));
     let miss = monitor
         .finish_request(282_000, Some(0))
         .expect("zero read is a real miss");
@@ -747,4 +760,78 @@ fn utc_day_boundaries() {
     assert_eq!(utc_day_of(UNIX_EPOCH + Duration::from_secs(86_399)), 0);
     assert_eq!(utc_day_of(UNIX_EPOCH + Duration::from_secs(86_400)), 1);
     assert_eq!(utc_day_of(UNIX_EPOCH - Duration::from_secs(1)), -1);
+}
+
+#[test]
+fn implicit_cache_whitelist_covers_domestic_and_major_providers() {
+    for provider in [
+        "openai",
+        "OpenAI-API",
+        "openrouter",
+        "deepseek",
+        "gemini",
+        "google",
+        "qwen",
+        "alibaba",
+        "dashscope",
+        "zai",
+        "z-ai",
+        "zhipu",
+        "moonshot",
+        "kimi",
+        "kimi-for-coding",
+        "minimax",
+        "MiniMax-CN",
+        "siliconflow",
+        "volcengine",
+        "openai-compatible:deepseek",
+        "openai-compatible:qwen",
+    ] {
+        assert!(provider_caches_implicitly(provider), "{provider}");
+    }
+    for provider in [
+        "",
+        "anthropic",
+        "claude",
+        "bedrock",
+        "aws-bedrock",
+        "copilot",
+        "cursor",
+        "antigravity",
+        "acp",
+        "magpie",
+        "unknown-relay",
+    ] {
+        assert!(!provider_caches_implicitly(provider), "{provider}");
+    }
+}
+
+#[test]
+fn proportional_tolerance_is_capped_at_8192_tokens() {
+    assert_eq!(MAX_PROPORTIONAL_TOLERANCE_TOKENS, 8_192);
+    let model = TailGapModel::default();
+    // 1M-token boundary: uncapped expected/33 would tolerate ~30K tokens of
+    // loss. Capped at 8192, an 8192-token shortfall passes and 8193 fails.
+    assert!(!model.is_miss("openai", 1_000_000, 1_000_000 - 8_192));
+    assert!(model.is_miss("openai", 1_000_000, 1_000_000 - 8_193));
+    // Below the cap the ~3% proportional floor still applies.
+    assert!(!model.is_miss("openai", 100_000, 100_000 - 3_000));
+}
+
+#[test]
+fn flagged_observe_does_not_lower_prev_read_baseline() {
+    let mut model = TailGapModel::default();
+    model.observe("deepseek", 99_000, 99_000, false);
+    // A flagged anomaly round with a collapsed read must not become the new
+    // regression baseline.
+    model.observe("deepseek", 100_000, 10_000, true);
+    // 3500 missed is within tolerance, but it is a real regression versus
+    // the preserved 99000 baseline (99000/33 = 3000 floor: 96000+3000 <= 99000).
+    assert!(model.is_miss("deepseek", 99_500, 96_000));
+    // Control: with the baseline actually lowered to 10000, the same read is
+    // unremarkable.
+    let mut lowered = TailGapModel::default();
+    lowered.observe("deepseek", 99_000, 99_000, false);
+    lowered.observe("deepseek", 100_000, 10_000, false);
+    assert!(!lowered.is_miss("deepseek", 99_500, 96_000));
 }

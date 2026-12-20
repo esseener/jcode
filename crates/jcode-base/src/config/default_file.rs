@@ -507,11 +507,11 @@ mode = "reactive"
 # Reactive starts at either threshold, whichever is reached first.
 # Zero disables the absolute token threshold.
 reactive_threshold = 0.80
-reactive_threshold_tokens = 400000
+reactive_threshold_tokens = 160000
 # Proactive/semantic checks become eligible at either floor, whichever is
 # reached first. This permits prediction, not unconditional compaction.
 proactive_floor = 0.40
-proactive_floor_tokens = 150000
+proactive_floor_tokens = 100000
 # Set proactive_floor_tokens = 0 to use only the percentage floor.
 # Per-provider threshold overrides (unset fields inherit from [compaction]):
 # [compaction.providers.gemini]
@@ -1010,9 +1010,9 @@ mod tests {
             toml::from_str::<Config>(&template).expect("the shipped config template must parse");
         assert!(config.tools.codemode);
         assert_eq!(config.compaction.reactive_threshold, 0.80);
-        assert_eq!(config.compaction.reactive_threshold_tokens, 400_000);
+        assert_eq!(config.compaction.reactive_threshold_tokens, 160_000);
         assert_eq!(config.compaction.proactive_floor, 0.40);
-        assert_eq!(config.compaction.proactive_floor_tokens, 150_000);
+        assert_eq!(config.compaction.proactive_floor_tokens, 100_000);
         assert_eq!(
             config.provider.anthropic_reasoning_effort.as_deref(),
             Some("low")

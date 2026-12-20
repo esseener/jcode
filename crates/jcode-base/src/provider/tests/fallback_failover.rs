@@ -554,11 +554,43 @@ fn openrouter_model_429_does_not_blacklist_other_models_after_switch() {
                 relay.attempts.lock().unwrap().as_slice(),
                 &["magpie:opencode-go/deepseek-v4.1-flash-free".to_string()]
             );
+            // The 429 cools down only this (account, model) pair: the other
+            // model on the same gateway has no cooldown, and an immediate
+            // retry of the limited model is skipped without reaching the
+            // runtime again.
+            assert!(
+                relay_model_cooldown_remaining(
+                    "openrouter",
+                    "magpie:opencode-go/deepseek-v4.1-flash-free"
+                )
+                .is_some(),
+                "model-level 429 should start a per-model cooldown"
+            );
+            assert!(
+                relay_model_cooldown_remaining("openrouter", "magpie:omni/gpt-6.1-sol").is_none(),
+                "second model on the same gateway must not be cooled down"
+            );
+            let retry = provider.complete(&[], &[], "system", None).await;
+            assert!(retry.is_err(), "cooling-down model should be skipped");
+            assert_eq!(
+                relay.attempts.lock().unwrap().len(),
+                1,
+                "skipped retry must not reach the relay runtime"
+            );
 
             provider
                 .set_model("openrouter:magpie:omni/gpt-6.1-sol")
                 .expect("switching to another model on the relay should succeed");
             assert_eq!(provider.active_provider(), ActiveProvider::OpenRouter);
+            // Switching away precisely clears the old model's cooldown...
+            assert!(
+                relay_model_cooldown_remaining(
+                    "openrouter",
+                    "magpie:opencode-go/deepseek-v4.1-flash-free"
+                )
+                .is_none(),
+                "set_model should clear only the previous model's cooldown"
+            );
 
             let _stream = provider
                 .complete(&[], &[], "system", None)
@@ -572,6 +604,104 @@ fn openrouter_model_429_does_not_blacklist_other_models_after_switch() {
                 ]
             );
             clear_provider_unavailable_for_account("openrouter");
+            clear_relay_model_cooldown("openrouter", "magpie:opencode-go/deepseek-v4.1-flash-free");
+            clear_relay_model_cooldown("openrouter", "magpie:omni/gpt-6.1-sol");
         });
+    });
+}
+
+#[test]
+fn relay_model_cooldown_backoff_increases_and_caps() {
+    use std::time::Duration;
+    assert_eq!(relay_model_cooldown_duration(1), Duration::from_secs(30));
+    assert_eq!(relay_model_cooldown_duration(2), Duration::from_secs(60));
+    assert_eq!(relay_model_cooldown_duration(3), Duration::from_secs(120));
+    assert_eq!(relay_model_cooldown_duration(4), Duration::from_secs(240));
+    assert_eq!(relay_model_cooldown_duration(5), Duration::from_secs(300));
+    assert_eq!(relay_model_cooldown_duration(6), Duration::from_secs(300));
+    assert_eq!(
+        relay_model_cooldown_duration(u32::MAX),
+        Duration::from_secs(300)
+    );
+}
+
+#[test]
+fn relay_model_rate_limit_classification() {
+    assert!(error_is_relay_model_rate_limit(
+        "429 Too Many Requests: model x is rate limited"
+    ));
+    assert!(error_is_relay_model_rate_limit("HTTP 429"));
+    assert!(error_is_relay_model_rate_limit(
+        "rate limit exceeded for model y"
+    ));
+    assert!(!error_is_relay_model_rate_limit(
+        "HTTP 500 Internal Server Error"
+    ));
+    assert!(!error_is_relay_model_rate_limit(
+        "backend returned code 14290"
+    ));
+    assert!(!error_is_relay_model_rate_limit("connection refused"));
+}
+
+#[test]
+fn relay_model_cooldown_is_per_model_and_clear_is_precise() {
+    with_clean_provider_test_env(|| {
+        use std::time::Duration;
+        clear_provider_unavailable_for_account("openrouter");
+        let key = "openrouter";
+        let model_a = "relay-cooldown-test/model-a";
+        let model_b = "relay-cooldown-test/model-b";
+        clear_relay_model_cooldown(key, model_a);
+        clear_relay_model_cooldown(key, model_b);
+
+        // First 429: 30s backoff, only model A is affected.
+        assert_eq!(
+            record_relay_model_rate_limit(key, model_a),
+            Duration::from_secs(30)
+        );
+        let remaining = relay_model_cooldown_remaining(key, model_a).expect("cooling down");
+        assert!(remaining > Duration::ZERO && remaining <= Duration::from_secs(30));
+        assert!(relay_model_cooldown_remaining(key, model_b).is_none());
+
+        // Repeated 429s back off exponentially and cap at 300s.
+        assert_eq!(
+            record_relay_model_rate_limit(key, model_a),
+            Duration::from_secs(60)
+        );
+        assert_eq!(
+            record_relay_model_rate_limit(key, model_a),
+            Duration::from_secs(120)
+        );
+        assert_eq!(
+            record_relay_model_rate_limit(key, model_a),
+            Duration::from_secs(240)
+        );
+        assert_eq!(
+            record_relay_model_rate_limit(key, model_a),
+            Duration::from_secs(300)
+        );
+        assert_eq!(
+            record_relay_model_rate_limit(key, model_a),
+            Duration::from_secs(300)
+        );
+
+        // Model B has its own independent strike count.
+        assert_eq!(
+            record_relay_model_rate_limit(key, model_b),
+            Duration::from_secs(30)
+        );
+
+        // Clearing A precisely leaves B (and the global marker) untouched.
+        clear_relay_model_cooldown(key, model_a);
+        assert!(relay_model_cooldown_remaining(key, model_a).is_none());
+        assert!(relay_model_cooldown_remaining(key, model_b).is_some());
+        assert_eq!(
+            provider_unavailability_detail_for_account("openrouter"),
+            None,
+            "per-model cooldowns must never mark the whole gateway unavailable"
+        );
+
+        clear_relay_model_cooldown(key, model_b);
+        assert!(relay_model_cooldown_remaining(key, model_b).is_none());
     });
 }

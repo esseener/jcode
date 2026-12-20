@@ -5,6 +5,13 @@ use ratatui::{
     prelude::*,
     widgets::{Block, Borders, Paragraph, Wrap},
 };
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+
+/// Display columns a string occupies (CJK chars count as two), unlike
+/// byte length or char count.
+fn display_width(text: &str) -> usize {
+    UnicodeWidthStr::width(text)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
@@ -819,7 +826,7 @@ fn provider_detail_lines(report: &jcode_usage_types::ProviderUsage) -> Vec<Strin
         let name_width = report
             .limits
             .iter()
-            .map(|limit| limit.name.chars().count())
+            .map(|limit| display_width(&limit.name))
             .max()
             .unwrap_or(0);
         for limit in &report.limits {
@@ -829,12 +836,15 @@ fn provider_detail_lines(report: &jcode_usage_types::ProviderUsage) -> Vec<Strin
                 .map(format_reset_time)
                 .map(|value| format!(" · resets in {}", value))
                 .unwrap_or_default();
+            // Rust's format padding counts chars, not display columns, so
+            // pad CJK names manually to align the bars by column.
+            let padding = " ".repeat(name_width.saturating_sub(display_width(&limit.name)));
             lines.push(format!(
-                "• {:<width$} {}{}",
+                "• {}{} {}{}",
                 limit.name,
+                padding,
                 format_usage_bar(limit.usage_percent, 18),
                 reset,
-                width = name_width
             ));
         }
     }
@@ -865,14 +875,23 @@ fn truncate_with_ellipsis(input: &str, width: usize) -> String {
     if width == 0 {
         return String::new();
     }
-    let chars: Vec<char> = input.chars().collect();
-    if chars.len() <= width {
+    if display_width(input) <= width {
         return input.to_string();
     }
     if width <= 3 {
         return ".".repeat(width);
     }
-    let mut out: String = chars.into_iter().take(width - 3).collect();
+    let budget = width - 3;
+    let mut out = String::new();
+    let mut used = 0usize;
+    for ch in input.chars() {
+        let char_width = UnicodeWidthChar::width(ch).unwrap_or(0);
+        if used + char_width > budget {
+            break;
+        }
+        out.push(ch);
+        used += char_width;
+    }
     out.push_str("...");
     out
 }
@@ -984,6 +1003,55 @@ mod tests {
         assert!(
             bar_columns.windows(2).all(|pair| pair[0] == pair[1]),
             "bars must start at the same column, got {:?}",
+            bar_columns
+        );
+    }
+
+    #[test]
+    fn truncate_with_ellipsis_respects_display_width() {
+        let truncated = truncate_with_ellipsis("你好世界hello world", 8);
+        assert!(display_width(&truncated) <= 8, "got {truncated:?}");
+        assert!(truncated.ends_with("..."));
+        assert_eq!(truncate_with_ellipsis("短文本abc", 12), "短文本abc");
+        assert_eq!(truncate_with_ellipsis("你好世界", 3), "...");
+        assert_eq!(truncate_with_ellipsis("你好世界", 0), "");
+    }
+
+    #[test]
+    fn limit_lines_align_bars_by_display_width_for_cjk_names() {
+        let report = jcode_usage_types::ProviderUsage {
+            provider_name: "混合 Provider".to_string(),
+            limits: vec![
+                jcode_usage_types::UsageLimit {
+                    name: "包含额度".to_string(),
+                    usage_percent: 27.0,
+                    resets_at: None,
+                },
+                jcode_usage_types::UsageLimit {
+                    name: "Auto 自动".to_string(),
+                    usage_percent: 29.0,
+                    resets_at: None,
+                },
+                jcode_usage_types::UsageLimit {
+                    name: "API".to_string(),
+                    usage_percent: 2.0,
+                    resets_at: None,
+                },
+            ],
+            ..Default::default()
+        };
+        let lines = provider_detail_lines(&report);
+        let bar_columns: Vec<usize> = lines
+            .iter()
+            .filter_map(|line| {
+                let idx = line.find(['█', '░'])?;
+                Some(display_width(&line[..idx]))
+            })
+            .collect();
+        assert_eq!(bar_columns.len(), 3);
+        assert!(
+            bar_columns.windows(2).all(|pair| pair[0] == pair[1]),
+            "bars must start at the same display column, got {:?}",
             bar_columns
         );
     }

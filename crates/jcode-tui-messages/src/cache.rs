@@ -22,33 +22,102 @@ struct MessageCacheKey {
     show_link_urls: bool,
 }
 
-#[derive(Default)]
+struct CachedLineEntry {
+    lines: Arc<Vec<Line<'static>>>,
+    bytes: usize,
+    last_access: u64,
+}
+
 struct MessageCacheState {
-    entries: HashMap<MessageCacheKey, Arc<Vec<Line<'static>>>>,
+    entries: HashMap<MessageCacheKey, CachedLineEntry>,
     order: VecDeque<MessageCacheKey>,
+    total_bytes: usize,
+    access_counter: u64,
+    max_bytes: usize,
+}
+
+impl Default for MessageCacheState {
+    fn default() -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+            total_bytes: 0,
+            access_counter: 0,
+            max_bytes: MESSAGE_CACHE_MAX_BYTES,
+        }
+    }
 }
 
 impl MessageCacheState {
-    #[cfg(test)]
-    fn get(&self, key: &MessageCacheKey) -> Option<Vec<Line<'static>>> {
-        self.entries.get(key).map(|lines| lines.as_ref().clone())
+    fn next_stamp(&mut self) -> u64 {
+        self.access_counter = self.access_counter.wrapping_add(1);
+        if self.access_counter == 0 {
+            self.access_counter = 1;
+        }
+        self.access_counter
     }
 
+    #[cfg(test)]
+    fn get(&mut self, key: &MessageCacheKey) -> Option<Vec<Line<'static>>> {
+        self.get_arc(key).map(|lines| lines.as_ref().clone())
+    }
+
+    /// Look up a cached entry and refresh its LRU access stamp.
+    fn get_arc(&mut self, key: &MessageCacheKey) -> Option<Arc<Vec<Line<'static>>>> {
+        let stamp = self.next_stamp();
+        let entry = self.entries.get_mut(key)?;
+        entry.last_access = stamp;
+        Some(Arc::clone(&entry.lines))
+    }
+
+    #[cfg(test)]
     fn insert(&mut self, key: MessageCacheKey, lines: Vec<Line<'static>>) {
-        let arc = Arc::new(lines);
-        if let std::collections::hash_map::Entry::Occupied(mut entry) =
-            self.entries.entry(key.clone())
-        {
-            entry.insert(arc);
-            return;
+        self.insert_arc(key, Arc::new(lines));
+    }
+
+    fn insert_arc(&mut self, key: MessageCacheKey, lines: Arc<Vec<Line<'static>>>) {
+        let bytes = estimate_lines_bytes(&lines);
+        let stamp = self.next_stamp();
+        if let Some(existing) = self.entries.get_mut(&key) {
+            self.total_bytes = self.total_bytes.saturating_sub(existing.bytes) + bytes;
+            existing.lines = lines;
+            existing.bytes = bytes;
+            existing.last_access = stamp;
+        } else {
+            if bytes > self.max_bytes {
+                return;
+            }
+            self.entries.insert(
+                key.clone(),
+                CachedLineEntry {
+                    lines,
+                    bytes,
+                    last_access: stamp,
+                },
+            );
+            self.order.push_back(key);
+            self.total_bytes += bytes;
         }
+        self.evict_over_budget();
+    }
 
-        self.entries.insert(key.clone(), arc);
-        self.order.push_back(key);
-
-        while self.order.len() > MESSAGE_CACHE_LIMIT {
-            if let Some(oldest) = self.order.pop_front() {
-                self.entries.remove(&oldest);
+    fn evict_over_budget(&mut self) {
+        while !self.entries.is_empty()
+            && (self.entries.len() > MESSAGE_CACHE_LIMIT || self.total_bytes > self.max_bytes)
+        {
+            let Some(lru_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_access)
+                .map(|(key, _)| key.clone())
+            else {
+                break;
+            };
+            if let Some(evicted) = self.entries.remove(&lru_key) {
+                self.total_bytes = self.total_bytes.saturating_sub(evicted.bytes);
+            }
+            if let Some(position) = self.order.iter().position(|key| key == &lru_key) {
+                self.order.remove(position);
             }
         }
     }
@@ -73,6 +142,23 @@ pub fn clear_message_cache() {
 }
 
 const MESSAGE_CACHE_LIMIT: usize = 2048;
+
+/// Maximum estimated bytes retained by the rendered-message cache.
+pub(crate) const MESSAGE_CACHE_MAX_BYTES: usize = 64 * 1024 * 1024;
+
+/// Estimate the heap bytes retained by rendered lines: the `Line`/`Span`
+/// structures (including span capacity) plus each span's text bytes.
+pub(crate) fn estimate_lines_bytes(lines: &[Line<'static>]) -> usize {
+    let mut total = 0usize;
+    for line in lines {
+        total += std::mem::size_of::<Line<'static>>();
+        total += line.spans.capacity() * std::mem::size_of::<Span<'static>>();
+        for span in &line.spans {
+            total += span.content.len();
+        }
+    }
+    total
+}
 
 /// Runtime-sensitive inputs that affect message rendering but are not intrinsic to a message.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -133,7 +219,8 @@ where
 
 /// Inspect cached rendered lines without cloning their spans or text. Misses use
 /// the same renderer and cache key as `get_cached_message_lines`.
-/// The projection runs under the cache lock and must not reenter this cache.
+/// The cache lock is only held for short lookups and inserts; rendering and
+/// projection always run outside the lock so they may safely reenter it.
 pub fn project_cached_message_lines<F, P, R>(
     msg: &DisplayMessage,
     width: u16,
@@ -146,16 +233,26 @@ where
     F: FnOnce(&DisplayMessage, u16, DiffDisplayMode) -> Vec<Line<'static>>,
     P: FnOnce(&[Line<'static>]) -> R,
 {
-    if cfg!(test) {
-        return project(&render(msg, width, diff_mode));
-    }
-
     let key = message_cache_key(msg, width, diff_mode, context);
-    let mut cache = match message_cache().lock() {
-        Ok(c) => c,
-        Err(poisoned) => poisoned.into_inner(),
+    let cached = {
+        let mut cache = match message_cache().lock() {
+            Ok(c) => c,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        cache.get_arc(&key)
     };
-    project_with_cache(&mut cache, key, || render(msg, width, diff_mode), project)
+    if let Some(lines) = cached {
+        return project(&lines);
+    }
+    let lines = Arc::new(render(msg, width, diff_mode));
+    {
+        let mut cache = match message_cache().lock() {
+            Ok(c) => c,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        cache.insert_arc(key, Arc::clone(&lines));
+    }
+    project(&lines)
 }
 
 fn message_cache_key(
@@ -164,6 +261,14 @@ fn message_cache_key(
     diff_mode: DiffDisplayMode,
     context: MessageCacheContext,
 ) -> MessageCacheKey {
+    // Only messages that actually contain a Mermaid diagram depend on the
+    // deferred-render epoch. Zeroing the epoch for every other message keeps
+    // one diagram landing on disk from invalidating the whole session cache.
+    let mermaid_epoch = if msg.content.contains("```mermaid") {
+        context.mermaid_epoch
+    } else {
+        0
+    };
     MessageCacheKey {
         width,
         diff_mode,
@@ -171,7 +276,7 @@ fn message_cache_key(
         content_len: msg.content.len(),
         diagram_mode: context.diagram_mode,
         centered: context.centered,
-        mermaid_epoch: context.mermaid_epoch,
+        mermaid_epoch,
         mermaid_aspect_bucket: context.mermaid_aspect_bucket,
         show_agentgrep_output: context.show_agentgrep_output,
         show_bash_output: context.show_bash_output,
@@ -181,18 +286,19 @@ fn message_cache_key(
     }
 }
 
+#[cfg(test)]
 fn project_with_cache<R>(
     cache: &mut MessageCacheState,
     key: MessageCacheKey,
     render: impl FnOnce() -> Vec<Line<'static>>,
     project: impl FnOnce(&[Line<'static>]) -> R,
 ) -> R {
-    if let Some(lines) = cache.entries.get(&key) {
-        return project(lines);
+    if let Some(lines) = cache.get_arc(&key) {
+        return project(&lines);
     }
-    let lines = render();
+    let lines = Arc::new(render());
     let result = project(&lines);
-    cache.insert(key, lines);
+    cache.insert_arc(key, Arc::clone(&lines));
     result
 }
 
@@ -275,13 +381,25 @@ mod tests {
         }
         changed_context!(diagram_mode, DiagramDisplayMode::Margin);
         changed_context!(centered, true);
-        changed_context!(mermaid_epoch, 1);
         changed_context!(mermaid_aspect_bucket, Some(7));
         changed_context!(show_agentgrep_output, false);
         changed_context!(show_bash_output, false);
         changed_context!(tool_call_details, false);
         changed_context!(latex_rendering, LatexRenderingMode::Unicode);
         changed_context!(show_link_urls, true);
+        // Non-Mermaid messages ignore mermaid_epoch entirely.
+        assert_eq!(
+            message_cache_key(
+                &msg,
+                80,
+                DiffDisplayMode::Off,
+                MessageCacheContext {
+                    mermaid_epoch: 1,
+                    ..context
+                },
+            ),
+            key
+        );
         let mut changed = msg.clone();
         changed.title = None;
         changed_keys.push(message_cache_key(
@@ -365,7 +483,7 @@ mod tests {
         let weak = {
             let mut cache = message_cache().lock().unwrap();
             cache.insert(key.clone(), vec![Line::from("derived text".repeat(100))]);
-            Arc::downgrade(cache.entries.get(&key).unwrap())
+            Arc::downgrade(&cache.entries.get(&key).unwrap().lines)
         };
         clear_message_cache();
         assert!(weak.upgrade().is_none());
@@ -374,6 +492,7 @@ mod tests {
         assert_eq!(cache.entries.capacity(), 0);
         assert!(cache.order.is_empty());
         assert_eq!(cache.order.capacity(), 0);
+        assert_eq!(cache.total_bytes, 0);
     }
 
     #[test]
@@ -381,6 +500,102 @@ mod tests {
         assert_eq!(centered_wrap_width(120, true, 96), 96);
         assert_eq!(centered_wrap_width(80, true, 96), 80);
         assert_eq!(centered_wrap_width(120, false, 96), 120);
+    }
+
+    fn cache_key(message_hash: u64) -> MessageCacheKey {
+        MessageCacheKey {
+            width: 80,
+            diff_mode: DiffDisplayMode::default(),
+            message_hash,
+            content_len: 10,
+            diagram_mode: DiagramDisplayMode::default(),
+            centered: false,
+            mermaid_epoch: 0,
+            mermaid_aspect_bucket: None,
+            show_agentgrep_output: true,
+            show_bash_output: true,
+            tool_call_details: true,
+            latex_rendering: LatexRenderingMode::Image,
+            show_link_urls: false,
+        }
+    }
+
+    #[test]
+    fn lru_hit_keeps_hot_entry_from_eviction() {
+        let mut cache = MessageCacheState::default();
+        for hash in 0..MESSAGE_CACHE_LIMIT as u64 {
+            cache.insert(cache_key(hash), vec![Line::from("x")]);
+        }
+        assert!(cache.get_arc(&cache_key(0)).is_some());
+        cache.insert(cache_key(MESSAGE_CACHE_LIMIT as u64), vec![Line::from("x")]);
+        assert!(
+            cache.get_arc(&cache_key(0)).is_some(),
+            "recently used entry must survive eviction"
+        );
+        assert!(
+            cache.get_arc(&cache_key(1)).is_none(),
+            "least recently used entry must be evicted first"
+        );
+    }
+
+    #[test]
+    fn byte_budget_evicts_least_recently_used_entry() {
+        let lines = || vec![Line::from("x".repeat(100))];
+        let entry_bytes = estimate_lines_bytes(&lines());
+        assert!(entry_bytes > 100);
+        let mut cache = MessageCacheState::default();
+        cache.max_bytes = entry_bytes * 2;
+        cache.insert(cache_key(1), lines());
+        cache.insert(cache_key(2), lines());
+        assert!(cache.get_arc(&cache_key(1)).is_some());
+        cache.insert(cache_key(3), lines());
+        assert!(cache.get_arc(&cache_key(1)).is_some());
+        assert!(cache.get_arc(&cache_key(2)).is_none());
+        assert!(cache.get_arc(&cache_key(3)).is_some());
+        assert!(cache.total_bytes <= cache.max_bytes);
+    }
+
+    #[test]
+    fn non_mermaid_message_survives_mermaid_epoch_change() {
+        let msg = DisplayMessage::assistant("plain answer without diagrams");
+        let base = context();
+        let key_at_epoch = |epoch| {
+            message_cache_key(
+                &msg,
+                80,
+                DiffDisplayMode::Off,
+                MessageCacheContext {
+                    mermaid_epoch: epoch,
+                    ..base
+                },
+            )
+        };
+        assert_eq!(key_at_epoch(0), key_at_epoch(42));
+        let mut cache = MessageCacheState::default();
+        cache.insert(key_at_epoch(0), vec![Line::from("cached")]);
+        assert!(cache.get_arc(&key_at_epoch(42)).is_some());
+    }
+
+    #[test]
+    fn mermaid_message_key_tracks_mermaid_epoch() {
+        let msg = DisplayMessage::assistant("```mermaid\nflowchart LR\nA --> B\n```");
+        let base = context();
+        let key_at_epoch = |epoch| {
+            message_cache_key(
+                &msg,
+                80,
+                DiffDisplayMode::Off,
+                MessageCacheContext {
+                    mermaid_epoch: epoch,
+                    ..base
+                },
+            )
+        };
+        assert_ne!(key_at_epoch(0), key_at_epoch(1));
+        let mut cache = MessageCacheState::default();
+        cache.insert(key_at_epoch(0), vec![Line::from("small")]);
+        assert!(cache.get_arc(&key_at_epoch(1)).is_none());
+        assert!(cache.get_arc(&key_at_epoch(0)).is_some());
     }
 
     #[test]

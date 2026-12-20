@@ -619,5 +619,8 @@ fn hidden_providers_filters_builtin_aliases_without_hiding_compatible_profiles()
 
     let custom_hidden = vec![" MAGPIE ".to_string()];
     assert!(route_matches_hidden_provider(&magpie, &custom_hidden));
-    assert!(!route_matches_hidden_provider(&openai_oauth, &custom_hidden));
+    assert!(!route_matches_hidden_provider(
+        &openai_oauth,
+        &custom_hidden
+    ));
 }

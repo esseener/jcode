@@ -434,11 +434,11 @@ impl Default for CompactionConfig {
         Self {
             mode: CompactionMode::Reactive,
             reactive_threshold: 0.80,
-            reactive_threshold_tokens: 400_000,
+            reactive_threshold_tokens: 160_000,
             lookahead_turns: 15,
             ewma_alpha: 0.3,
             proactive_floor: 0.40,
-            proactive_floor_tokens: 150_000,
+            proactive_floor_tokens: 100_000,
             min_samples: 3,
             stall_window: 5,
             min_turns_between_compactions: 10,
@@ -508,6 +508,39 @@ pub struct NamedProviderModelConfig {
     pub input: Vec<String>,
 }
 
+/// User-configured per-model pricing in USD per million tokens.
+///
+/// Keyed by model id in [`NamedProviderConfig::pricing`]; the `"*"` key
+/// applies to any model without a more specific entry. Explicit entries win
+/// over every built-in/catalog price source, including for local relays.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct CustomModelPricing {
+    #[serde(alias = "input")]
+    pub input_per_million: f64,
+    #[serde(alias = "output")]
+    pub output_per_million: f64,
+    #[serde(default, alias = "cache_read", skip_serializing_if = "Option::is_none")]
+    pub cache_read_per_million: Option<f64>,
+    #[serde(
+        default,
+        alias = "cache_write",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub cache_write_per_million: Option<f64>,
+}
+
+impl Default for CustomModelPricing {
+    fn default() -> Self {
+        Self {
+            input_per_million: 0.0,
+            output_per_million: 0.0,
+            cache_read_per_million: None,
+            cache_write_per_million: None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct NamedProviderConfig {
@@ -533,6 +566,11 @@ pub struct NamedProviderConfig {
     pub allow_provider_pinning: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub models: Vec<NamedProviderModelConfig>,
+    /// Optional per-model USD pricing overrides (per million tokens), keyed
+    /// by model id; `"*"` is the per-provider default. When a model matches,
+    /// these prices win over static tables and the models.dev catalog.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub pricing: BTreeMap<String, CustomModelPricing>,
     /// Extra top-level JSON fields merged into every chat/completions request
     /// body sent to this provider. Lets users inject non-standard parameters
     /// some OpenAI-compatible backends require (e.g. NVIDIA NIM DeepSeek-V4
@@ -576,6 +614,7 @@ impl Default for NamedProviderConfig {
             model_catalog: false,
             allow_provider_pinning: false,
             models: Vec::new(),
+            pricing: BTreeMap::new(),
             extra_body: None,
             supports_reasoning_effort: None,
             disable_reasoning_heuristics: false,
