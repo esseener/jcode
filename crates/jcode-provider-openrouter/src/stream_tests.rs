@@ -127,6 +127,67 @@ fn cache_creation_only_usage_is_not_dropped() {
 }
 
 #[test]
+fn deepseek_native_prompt_cache_hit_tokens_are_reported() {
+    let mut stream = test_stream();
+    stream.buffer =
+        "data: {\"usage\":{\"prompt_tokens\":20000,\"prompt_cache_hit_tokens\":19456}}\n\n"
+            .to_string();
+    assert!(matches!(
+        stream.parse_next_event(),
+        Some(StreamEvent::TokenUsage {
+            input_tokens: Some(20000),
+            cache_read_input_tokens: Some(19456),
+            cache_creation_input_tokens: None,
+            ..
+        })
+    ));
+    assert!(stream.parse_next_event().is_none());
+}
+
+#[test]
+fn relay_stub_zero_does_not_mask_prompt_cache_hit_tokens() {
+    let mut stream = test_stream();
+    stream.buffer = concat!(
+        "data: {\"usage\":{\"prompt_tokens_details\":{\"cached_tokens\":0},",
+        "\"prompt_cache_hit_tokens\":31900}}\n\n"
+    )
+    .to_string();
+    assert!(matches!(
+        stream.parse_next_event(),
+        Some(StreamEvent::TokenUsage {
+            cache_read_input_tokens: Some(31900),
+            ..
+        })
+    ));
+    assert!(stream.parse_next_event().is_none());
+}
+
+#[test]
+fn cache_read_tokens_absent_is_none_and_explicit_zero_is_some() {
+    let mut absent = test_stream();
+    absent.buffer = "data: {\"usage\":{\"prompt_tokens\":10}}\n\n".to_string();
+    assert!(matches!(
+        absent.parse_next_event(),
+        Some(StreamEvent::TokenUsage {
+            cache_read_input_tokens: None,
+            cache_creation_input_tokens: None,
+            ..
+        })
+    ));
+
+    let mut explicit_zero = test_stream();
+    explicit_zero.buffer = "data: {\"usage\":{\"prompt_cache_hit_tokens\":0}}\n\n".to_string();
+    assert!(matches!(
+        explicit_zero.parse_next_event(),
+        Some(StreamEvent::TokenUsage {
+            cache_read_input_tokens: Some(0),
+            cache_creation_input_tokens: None,
+            ..
+        })
+    ));
+}
+
+#[test]
 fn take_sse_event_splits_crlf_delimited_events() {
     let mut buffer = "data: a\r\n\r\ndata: b\r\n\r\n".to_string();
     assert_eq!(take_sse_event(&mut buffer).as_deref(), Some("data: a"));

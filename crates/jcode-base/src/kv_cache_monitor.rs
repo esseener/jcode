@@ -33,17 +33,39 @@ pub const OPENAI_MIN_MISSED_TOKENS: u64 = 2_048;
 /// alarms under the generic 1024 floor.
 pub const GEMINI_MIN_MISSED_TOKENS: u64 = 3_072;
 
+/// Custom OpenAI-compatible relays and automatic-prefix-caching providers
+/// (e.g. DeepSeek, OpenRouter, custom `[providers.<id>]` relays) routinely
+/// leave the last few thousand tokens uncached or fluctuate by ~1-2% on
+/// large contexts due to block alignment and reasoning/tool tail boundaries.
+pub const IMPLICIT_RELAY_MIN_MISSED_TOKENS: u64 = 4_096;
+
+/// Providers that cache only at explicit breakpoints. Everything else
+/// (OpenAI, Gemini/Antigravity, DeepSeek, OpenRouter, custom OpenAI-compatible
+/// relays, and `magpie`) relies on automatic prefix caching.
+pub fn provider_uses_explicit_cache_breakpoints(provider: &str) -> bool {
+    let provider = provider.trim().to_ascii_lowercase();
+    provider == "anthropic"
+        || provider == "claude"
+        || provider.starts_with("claude-")
+        || provider == "bedrock"
+        || provider == "aws-bedrock"
+}
+
 /// Prior tail-gap tolerance for a provider identity (`openai`, `OpenAI`, ...).
 /// For implicit-cache providers this is only the seed used until
 /// [`TailGapModel`] has learned the session's actual tail gap.
 pub fn min_missed_tokens_for_provider(provider: &str) -> u64 {
     let provider = provider.trim().to_ascii_lowercase();
-    if provider.starts_with("openai") {
+    if provider.is_empty() || provider_uses_explicit_cache_breakpoints(&provider) {
+        MIN_MISSED_TOKENS
+    } else if provider.starts_with("openai-compatible") {
+        IMPLICIT_RELAY_MIN_MISSED_TOKENS
+    } else if provider.starts_with("openai") {
         OPENAI_MIN_MISSED_TOKENS
     } else if provider.starts_with("antigravity") || provider.starts_with("gemini") {
         GEMINI_MIN_MISSED_TOKENS
     } else {
-        MIN_MISSED_TOKENS
+        IMPLICIT_RELAY_MIN_MISSED_TOKENS
     }
 }
 
@@ -52,10 +74,7 @@ pub fn min_missed_tokens_for_provider(provider: &str) -> u64 {
 /// against that boundary is a normal tail gap, not a loss. Explicit-breakpoint
 /// providers (Anthropic) cache exactly and keep the strict boundary check.
 pub fn provider_caches_implicitly(provider: &str) -> bool {
-    let provider = provider.trim().to_ascii_lowercase();
-    provider.starts_with("openai")
-        || provider.starts_with("antigravity")
-        || provider.starts_with("gemini")
+    !provider.trim().is_empty() && !provider_uses_explicit_cache_breakpoints(provider)
 }
 
 /// Clean tail gaps needed before the learned tolerance replaces the prior.
@@ -112,13 +131,25 @@ impl TailGapModel {
         if !provider_caches_implicitly(provider) {
             return missed >= min_missed_tokens_for_provider(provider);
         }
-        if self.same_provider(provider)
-            && let Some(prev) = self.prev_read
-            && read.saturating_add(MIN_MISSED_TOKENS) <= prev
-        {
+        // A zero read on a substantial prefix is always a real miss.
+        if read == 0 && expected >= MIN_MISSED_TOKENS {
             return true;
         }
-        missed > self.tolerance(provider)
+        let tol = self.tolerance(provider);
+        // Automatic prefix caching leaves an uncached tail and block-aligned
+        // reads jitter by ~1-3% on large contexts. Allow a proportional floor
+        // (~3% of the expected boundary) so a 98% hit rate is not a false miss.
+        let proportional_floor = expected / 33;
+        let effective_tol = tol.max(proportional_floor);
+        if self.same_provider(provider)
+            && let Some(prev) = self.prev_read
+        {
+            let regression_floor = MIN_MISSED_TOKENS.max(prev / 33);
+            if read.saturating_add(regression_floor) <= prev {
+                return true;
+            }
+        }
+        missed > effective_tol
     }
 
     /// Record a completed request. Flagged misses never train the model.

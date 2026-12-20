@@ -433,6 +433,109 @@ fn noise_floor_is_provider_specific() {
 }
 
 #[test]
+fn custom_relay_provider_classification() {
+    for provider in [
+        "magpie",
+        "deepseek",
+        "openrouter",
+        "openai-compatible",
+        "openai-compatible:local",
+        "openai",
+        "openai-oauth",
+        "openai-api",
+        "antigravity",
+        "gemini",
+    ] {
+        assert!(provider_caches_implicitly(provider), "{provider}");
+        assert!(
+            !provider_uses_explicit_cache_breakpoints(provider),
+            "{provider}"
+        );
+    }
+    for provider in [
+        "anthropic",
+        "claude",
+        "claude-opus",
+        "bedrock",
+        "aws-bedrock",
+        " Claude ",
+    ] {
+        assert!(!provider_caches_implicitly(provider), "{provider}");
+        assert!(
+            provider_uses_explicit_cache_breakpoints(provider),
+            "{provider}"
+        );
+        assert_eq!(
+            min_missed_tokens_for_provider(provider),
+            MIN_MISSED_TOKENS,
+            "{provider}"
+        );
+    }
+    for provider in ["magpie", "deepseek", "openrouter", "openai-compatible"] {
+        assert_eq!(
+            min_missed_tokens_for_provider(provider),
+            IMPLICIT_RELAY_MIN_MISSED_TOKENS,
+            "{provider}"
+        );
+    }
+}
+
+fn magpie_route() -> RequestRoute {
+    RequestRoute {
+        provider: "magpie".into(),
+        model: "a6/deepseek-v4.1-flash-1214".into(),
+        upstream_provider: None,
+        account: None,
+        cache_ttl_secs: None,
+        ttl_is_estimate: true,
+    }
+}
+
+#[test]
+fn custom_relay_deepseek_high_hit_rate_is_not_a_false_miss() {
+    // Real magpie + a6/deepseek-v4.1-flash-1214 sequence: 98%+ cache hit
+    // with a 1K-4K uncached tail and ~1% block jitter between calls.
+    const CALLS: &[(u64, u64)] = &[
+        (279_158, 278_272),
+        (279_435, 275_584),
+        (281_665, 279_296),
+        (283_615, 283_392),
+        (285_181, 280_064),
+        (285_786, 283_904),
+    ];
+    let mut monitor = KvCacheMonitor::new();
+    let mut signature = vec![10u64];
+    for (i, &(reusable, read)) in CALLS.iter().enumerate() {
+        signature.push(100 + i as u64);
+        monitor.begin_request(magpie_route(), sig(&signature));
+        assert_eq!(
+            monitor.finish_request(reusable, Some(read)),
+            None,
+            "call {i} ({reusable} -> {read}) is a high hit rate, not a miss"
+        );
+    }
+}
+
+#[test]
+fn custom_relay_real_cache_drop_and_zero_read_are_still_reported() {
+    let mut monitor = KvCacheMonitor::new();
+    monitor.begin_request(magpie_route(), sig(&[10]));
+    assert_eq!(monitor.finish_request(280_000, Some(280_000)), None);
+    monitor.begin_request(magpie_route(), sig(&[10, 11]));
+    let miss = monitor
+        .finish_request(281_000, Some(150_000))
+        .expect("53% hit rate is a real drop");
+    assert_eq!(miss.reason, MissReason::LowRead);
+    assert_eq!(miss.missed_tokens, 130_000);
+
+    monitor.begin_request(magpie_route(), sig(&[10, 11, 12]));
+    let miss = monitor
+        .finish_request(282_000, Some(0))
+        .expect("zero read is a real miss");
+    assert_eq!(miss.reason, MissReason::ZeroRead);
+}
+
+#[test]
 fn previous_cache_creation_is_reusable_but_uncached_tail_is_not() {
     let mut monitor = KvCacheMonitor::new();
     monitor.begin_request(route(), sig(&[10]));

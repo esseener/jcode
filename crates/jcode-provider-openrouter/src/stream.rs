@@ -499,29 +499,54 @@ impl OpenRouterStream {
                 let input_tokens = usage.get("prompt_tokens").and_then(|t| t.as_u64());
                 let output_tokens = usage.get("completion_tokens").and_then(|t| t.as_u64());
 
-                // OpenRouter returns cached tokens in various formats depending on provider:
+                // OpenRouter and relays return cached tokens in various formats:
                 // - "cached_tokens" (OpenRouter's unified field)
-                // - "prompt_tokens_details.cached_tokens" (OpenAI-style)
+                // - "prompt_tokens_details.cached_tokens" / "input_tokens_details.cached_tokens" (OpenAI-style)
+                // - "prompt_cache_hit_tokens" (DeepSeek native)
                 // - "cache_read_input_tokens" (Anthropic-style, passed through)
-                let cache_read_input_tokens = usage
-                    .get("cached_tokens")
-                    .and_then(|t| t.as_u64())
-                    .or_else(|| {
-                        usage
-                            .get("prompt_tokens_details")
-                            .and_then(|d| d.get("cached_tokens"))
-                            .and_then(|t| t.as_u64())
-                    })
-                    .or_else(|| {
-                        usage
-                            .get("cache_read_input_tokens")
-                            .and_then(|t| t.as_u64())
-                    });
+                // - "cached_content_token_count" (Gemini-style, passed through)
+                // Relays may emit a stub `0` next to a real counter, so keep the
+                // maximum positive value instead of the first present field.
+                let cache_read_input_tokens = [
+                    usage.get("cached_tokens").and_then(|t| t.as_u64()),
+                    usage
+                        .get("prompt_tokens_details")
+                        .and_then(|d| d.get("cached_tokens"))
+                        .and_then(|t| t.as_u64()),
+                    usage
+                        .get("input_tokens_details")
+                        .and_then(|d| d.get("cached_tokens"))
+                        .and_then(|t| t.as_u64()),
+                    usage
+                        .get("prompt_cache_hit_tokens")
+                        .and_then(|t| t.as_u64()),
+                    usage
+                        .get("cache_read_input_tokens")
+                        .and_then(|t| t.as_u64()),
+                    usage
+                        .get("cached_content_token_count")
+                        .and_then(|t| t.as_u64()),
+                ]
+                .into_iter()
+                .flatten()
+                .reduce(u64::max);
 
                 // Cache creation tokens (Anthropic-style, passed through for some providers)
-                let cache_creation_input_tokens = usage
-                    .get("cache_creation_input_tokens")
-                    .and_then(|t| t.as_u64());
+                let cache_creation_input_tokens = [
+                    usage
+                        .get("cache_creation_input_tokens")
+                        .and_then(|t| t.as_u64()),
+                    usage
+                        .get("prompt_tokens_details")
+                        .and_then(|d| d.get("cache_write_tokens"))
+                        .and_then(|t| t.as_u64()),
+                    usage
+                        .get("cache_write_input_tokens")
+                        .and_then(|t| t.as_u64()),
+                ]
+                .into_iter()
+                .flatten()
+                .reduce(u64::max);
 
                 // Refresh cache pin when we see cache activity
                 if (cache_read_input_tokens.is_some() || cache_creation_input_tokens.is_some())

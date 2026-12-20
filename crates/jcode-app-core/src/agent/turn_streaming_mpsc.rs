@@ -951,11 +951,13 @@ impl Agent {
                         if let Some(output) = output_tokens {
                             usage_output = Some(output);
                         }
-                        if cache_read_input_tokens.is_some() {
-                            usage_cache_read = cache_read_input_tokens;
+                        if let Some(cr) = cache_read_input_tokens {
+                            usage_cache_read =
+                                Some(usage_cache_read.map_or(cr, |prev| prev.max(cr)));
                         }
-                        if cache_creation_input_tokens.is_some() {
-                            usage_cache_creation = cache_creation_input_tokens;
+                        if let Some(cw) = cache_creation_input_tokens {
+                            usage_cache_creation =
+                                Some(usage_cache_creation.map_or(cw, |prev| prev.max(cw)));
                         }
                         // Don't hold output updates until the provider reports
                         // its prompt. Use the same wire zero as the final flush,
