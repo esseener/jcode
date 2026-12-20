@@ -1,6 +1,7 @@
 use sha2::{Digest, Sha256};
 use std::io;
 use std::path::Path;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::windows::named_pipe::{
     ClientOptions, NamedPipeClient, NamedPipeServer, ServerOptions,
@@ -283,6 +284,13 @@ impl<'a> AsyncWrite for SplitWriteRef<'a> {
     }
 }
 
+/// Bounded `ERROR_PIPE_BUSY` retry for `SyncStream::connect`: a readiness
+/// probe (`is_socket_path`) opens and closes the single waiting instance, and
+/// the server needs a brief window to publish the replacement instance.
+const SYNC_CONNECT_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+const SYNC_CONNECT_BUSY_INITIAL_SLEEP: Duration = Duration::from_millis(5);
+const SYNC_CONNECT_BUSY_MAX_SLEEP: Duration = Duration::from_millis(50);
+
 /// Blocking named-pipe facade. The handle is overlapped so a blocked reader
 /// never prevents a clone from writing (as synchronous duplicated handles do).
 /// Each operation owns its event and OVERLAPPED until completion, including
@@ -305,20 +313,50 @@ struct SyncPipeState {
 
 impl SyncStream {
     pub fn connect(path: &Path) -> io::Result<Self> {
+        Self::connect_with_busy_timeout(path, SYNC_CONNECT_BUSY_TIMEOUT)
+    }
+
+    pub(crate) fn connect_with_busy_timeout(
+        path: &Path,
+        busy_timeout: Duration,
+    ) -> io::Result<Self> {
         use jcode_sys::windows::overlapped::FILE_FLAG_OVERLAPPED;
         use std::os::windows::fs::OpenOptionsExt;
 
-        let handle = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .custom_flags(FILE_FLAG_OVERLAPPED)
-            .open(path_to_pipe_name(path))?;
-        Ok(Self {
-            inner: std::sync::Arc::new(SyncPipe {
-                handle,
-                state: std::sync::Mutex::new(SyncPipeState::default()),
-            }),
-        })
+        let pipe_name = path_to_pipe_name(path);
+        let started = Instant::now();
+        let mut delay = SYNC_CONNECT_BUSY_INITIAL_SLEEP;
+        loop {
+            match std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .custom_flags(FILE_FLAG_OVERLAPPED)
+                .open(&pipe_name)
+            {
+                Ok(handle) => {
+                    return Ok(Self {
+                        inner: std::sync::Arc::new(SyncPipe {
+                            handle,
+                            state: std::sync::Mutex::new(SyncPipeState::default()),
+                        }),
+                    });
+                }
+                Err(e)
+                    if e.raw_os_error()
+                        == Some(windows_sys::Win32::Foundation::ERROR_PIPE_BUSY as i32) =>
+                {
+                    let Some(remaining) = busy_timeout.checked_sub(started.elapsed()) else {
+                        return Err(e);
+                    };
+                    if remaining.is_zero() {
+                        return Err(e);
+                    }
+                    std::thread::sleep(delay.min(remaining));
+                    delay = (delay * 2).min(SYNC_CONNECT_BUSY_MAX_SLEEP);
+                }
+                Err(e) => return Err(e),
+            }
+        }
     }
 
     pub fn try_clone(&self) -> io::Result<Self> {
@@ -716,5 +754,112 @@ mod tests {
             is_socket_path(&path),
             "a busy named pipe must still be recognized as a live server endpoint"
         );
+    }
+
+    /// Regression test for the cold-start race: `is_socket_path` opens and
+    /// closes the single waiting instance, and the synchronous client must
+    /// retry `ERROR_PIPE_BUSY` until the server publishes the replacement
+    /// instance instead of failing immediately. The client runs on a plain
+    /// `std::thread` joined via `spawn_blocking` so blocking it does not
+    /// starve the current-thread runtime driving the accept loop.
+    #[tokio::test]
+    async fn sync_connect_retries_pipe_busy_after_is_socket_path_probe() {
+        let path = std::env::temp_dir().join(format!(
+            "jcode-sync-busy-retry-{}-{}.sock",
+            std::process::id(),
+            BUSY_PIPE_TEST_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let listener = Listener::bind(&path).expect("bind named pipe");
+        let server_task = tokio::spawn(async move {
+            let mut listener = listener;
+            loop {
+                let (mut stream, _) = match listener.accept().await {
+                    Ok(accepted) => accepted,
+                    Err(_) => break,
+                };
+                // Readiness probes close with no bytes; real clients send one
+                // byte and expect it echoed back.
+                let mut buf = [0u8; 1];
+                let read =
+                    tokio::time::timeout(std::time::Duration::from_secs(5), stream.read(&mut buf))
+                        .await;
+                if matches!(read, Ok(Ok(1))) {
+                    let _ = stream.write_all(&buf).await;
+                    let _ = stream.flush().await;
+                }
+            }
+        });
+
+        let client_path = path.clone();
+        let joined = tokio::task::spawn_blocking(move || {
+            std::thread::spawn(move || {
+                use std::io::{Read, Write};
+
+                for _ in 0..20 {
+                    assert!(
+                        is_socket_path(&client_path),
+                        "probe must open the waiting instance"
+                    );
+                    // No sleep between the probe and the connect: this is the
+                    // exact window in which ERROR_PIPE_BUSY used to surface.
+                    let mut stream = SyncStream::connect(&client_path)
+                        .expect("SyncStream::connect after probe must retry ERROR_PIPE_BUSY");
+                    stream
+                        .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                        .expect("set read timeout");
+                    stream
+                        .write_all(&[0xa5])
+                        .expect("write byte to echoed pipe");
+                    let mut buf = [0u8; 1];
+                    stream
+                        .read_exact(&mut buf)
+                        .expect("read echoed byte from live connection");
+                    assert_eq!(buf, [0xa5], "echoed byte must come from the live server");
+                }
+            })
+            .join()
+        })
+        .await
+        .expect("blocking client task should not be cancelled");
+
+        server_task.abort();
+        let _ = server_task.await;
+
+        assert!(
+            joined.is_ok(),
+            "SyncStream client thread panicked: {:?}",
+            joined.err()
+        );
+    }
+
+    #[tokio::test]
+    async fn sync_connect_respects_busy_timeout_when_server_never_accepts() {
+        let path = std::env::temp_dir().join(format!(
+            "jcode-sync-busy-timeout-{}-{}.sock",
+            std::process::id(),
+            BUSY_PIPE_TEST_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _listener = Listener::bind(&path).expect("bind named pipe");
+        assert!(
+            is_socket_path(&path),
+            "probe must consume the single waiting instance"
+        );
+
+        let started = std::time::Instant::now();
+        let result =
+            SyncStream::connect_with_busy_timeout(&path, std::time::Duration::from_millis(60));
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(1),
+            "busy retry must respect its timeout promptly, took {elapsed:?}"
+        );
+        match result {
+            Ok(_) => panic!("connect must fail when the server never accepts"),
+            Err(error) => assert_eq!(
+                error.raw_os_error(),
+                Some(windows_sys::Win32::Foundation::ERROR_PIPE_BUSY as i32),
+                "timed-out retry must surface the last ERROR_PIPE_BUSY"
+            ),
+        }
     }
 }
