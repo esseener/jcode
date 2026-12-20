@@ -495,16 +495,30 @@ fn opt_out_marker_path() -> Option<std::path::PathBuf> {
 /// Whether telemetry is disabled by an environment variable rather than by the
 /// persisted marker. Env opt-outs win, so UI should present themselves as
 /// read-only in that case.
-pub fn opt_out_forced_by_env() -> bool {
-    fn is_truthy(name: &str) -> bool {
-        jcode_env::var(name).is_ok_and(|value| {
-            !matches!(
-                value.trim().to_ascii_lowercase().as_str(),
-                "" | "0" | "false" | "no" | "off"
-            )
-        })
+fn env_var_is_truthy(name: &str) -> bool {
+    jcode_env::var(name).is_ok_and(|value| {
+        !matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "" | "0" | "false" | "no" | "off"
+        )
+    })
+}
+
+/// China-edition default: telemetry stays off unless the user explicitly sets
+/// `JCODE_CN_ALLOW_TELEMETRY` to a truthy value. Explicit opt-outs always win.
+fn opt_out_forced_with_default(cn_default_disabled: bool) -> bool {
+    if cn_default_disabled && !env_var_is_truthy("JCODE_CN_ALLOW_TELEMETRY") {
+        return true;
     }
-    is_truthy("JCODE_NO_TELEMETRY") || is_truthy("DO_NOT_TRACK")
+    env_var_is_truthy("JCODE_NO_TELEMETRY") || env_var_is_truthy("DO_NOT_TRACK")
+}
+
+pub fn opt_out_forced_by_env() -> bool {
+    #[cfg(not(test))]
+    let cn_default_disabled = true;
+    #[cfg(test)]
+    let cn_default_disabled = false;
+    opt_out_forced_with_default(cn_default_disabled)
 }
 
 /// Persist the user's anonymous-usage telemetry choice. `enabled == false`

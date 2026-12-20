@@ -20,6 +20,7 @@ struct TestEnvironment {
     previous_home: Option<OsString>,
     previous_no_telemetry: Option<OsString>,
     previous_do_not_track: Option<OsString>,
+    previous_cn_allow_telemetry: Option<OsString>,
     _lock: MutexGuard<'static, ()>,
 }
 
@@ -28,6 +29,10 @@ impl Drop for TestEnvironment {
         restore_env_var("JCODE_HOME", self.previous_home.take());
         restore_env_var("JCODE_NO_TELEMETRY", self.previous_no_telemetry.take());
         restore_env_var("DO_NOT_TRACK", self.previous_do_not_track.take());
+        restore_env_var(
+            "JCODE_CN_ALLOW_TELEMETRY",
+            self.previous_cn_allow_telemetry.take(),
+        );
     }
 }
 
@@ -49,15 +54,18 @@ fn global_test_lock() -> TestEnvironment {
     let previous_home = jcode_env::var_os("JCODE_HOME");
     let previous_no_telemetry = jcode_env::var_os("JCODE_NO_TELEMETRY");
     let previous_do_not_track = jcode_env::var_os("DO_NOT_TRACK");
+    let previous_cn_allow_telemetry = jcode_env::var_os("JCODE_CN_ALLOW_TELEMETRY");
     jcode_core::env::set_var("JCODE_HOME", home.path());
     jcode_core::env::remove_var("JCODE_NO_TELEMETRY");
     jcode_core::env::remove_var("DO_NOT_TRACK");
+    jcode_core::env::remove_var("JCODE_CN_ALLOW_TELEMETRY");
 
     TestEnvironment {
         _home: home,
         previous_home,
         previous_no_telemetry,
         previous_do_not_track,
+        previous_cn_allow_telemetry,
         _lock: lock,
     }
 }
@@ -91,6 +99,19 @@ fn record_turn_emits_prompt_submitted_immediately() {
     if let Ok(mut session) = SESSION_STATE.lock() {
         *session = None;
     }
+}
+
+#[test]
+fn cn_edition_defaults_telemetry_off_and_explicit_opt_out_still_wins() {
+    let _guard = lock_test_env();
+    assert!(opt_out_forced_with_default(true));
+    assert!(!opt_out_forced_with_default(false));
+
+    jcode_core::env::set_var("JCODE_CN_ALLOW_TELEMETRY", "1");
+    assert!(!opt_out_forced_with_default(true));
+
+    jcode_core::env::set_var("JCODE_NO_TELEMETRY", "1");
+    assert!(opt_out_forced_with_default(true));
 }
 
 #[test]
