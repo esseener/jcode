@@ -540,6 +540,46 @@ pub(super) async fn fetch_gemini_usage_report() -> Option<ProviderUsage> {
     })
 }
 
+/// Gemini Code Assist OAuth report built purely from local state. Code
+/// Assist does not expose account quota through this local path, so report
+/// no limits instead of fabricating quota numbers (same honest convention
+/// as the Antigravity local report). No network call is made.
+pub(super) fn gemini_oauth_usage_report(
+    email: Option<&str>,
+    project: Option<&str>,
+) -> ProviderUsage {
+    let mut extra_info = Vec::new();
+    if let Some(email) = email.map(str::trim).filter(|email| !email.is_empty()) {
+        extra_info.push(("Account".to_string(), email.to_string()));
+    }
+    if let Some(project) = project.map(str::trim).filter(|project| !project.is_empty()) {
+        extra_info.push(("Project".to_string(), project.to_string()));
+    }
+    extra_info.push(("Auth".to_string(), "Gemini Code Assist (OAuth)".to_string()));
+    extra_info.push((
+        "Account quota".to_string(),
+        "Not reported by Gemini Code Assist OAuth".to_string(),
+    ));
+    ProviderUsage {
+        provider_name: "Google Gemini (OAuth)".to_string(),
+        limits: Vec::new(),
+        extra_info,
+        ..Default::default()
+    }
+}
+
+/// Local Gemini Code Assist OAuth report, present only when OAuth tokens
+/// are loadable (native `gemini_oauth.json` or trusted external Gemini CLI
+/// OAuth via `auth::gemini::load_tokens`). Never touches the network.
+pub(super) async fn fetch_gemini_oauth_usage_report() -> Option<ProviderUsage> {
+    let tokens = auth::gemini::load_tokens().ok()?;
+    let project = auth::gemini::cloud_project();
+    Some(gemini_oauth_usage_report(
+        tokens.email.as_deref(),
+        project.as_deref(),
+    ))
+}
+
 /// Cursor monthly plan usage from the dashboard endpoint. Works with any
 /// direct credential (auth.json token, vscdb token, or an exchanged API
 /// key). When the usage call fails, falls back to the `/v0/me` probe so the

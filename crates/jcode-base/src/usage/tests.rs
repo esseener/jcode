@@ -870,6 +870,55 @@ fn test_activity_sweeper_skips_sources_with_dedicated_reports() {
 }
 
 #[test]
+fn gemini_oauth_usage_report_includes_account_and_project_when_present() {
+    let report =
+        provider_fetch::gemini_oauth_usage_report(Some("user@example.com"), Some("my-project"));
+    assert_eq!(report.provider_name, "Google Gemini (OAuth)");
+    assert!(report.limits.is_empty());
+    assert!(!report.hard_limit_reached);
+    assert!(report.error.is_none());
+    assert_eq!(
+        report.extra_info,
+        vec![
+            ("Account".to_string(), "user@example.com".to_string()),
+            ("Project".to_string(), "my-project".to_string()),
+            ("Auth".to_string(), "Gemini Code Assist (OAuth)".to_string()),
+            (
+                "Account quota".to_string(),
+                "Not reported by Gemini Code Assist OAuth".to_string()
+            ),
+        ]
+    );
+}
+
+#[test]
+fn gemini_oauth_usage_report_omits_missing_or_blank_account_and_project() {
+    for (email, project) in [(None, None), (Some("  "), Some("")), (Some(""), Some("  "))] {
+        let report = provider_fetch::gemini_oauth_usage_report(email, project);
+        assert_eq!(report.provider_name, "Google Gemini (OAuth)");
+        assert!(report.limits.is_empty());
+        assert_eq!(
+            report.extra_info,
+            vec![
+                ("Auth".to_string(), "Gemini Code Assist (OAuth)".to_string()),
+                (
+                    "Account quota".to_string(),
+                    "Not reported by Gemini Code Assist OAuth".to_string()
+                ),
+            ]
+        );
+    }
+}
+
+#[test]
+fn gemini_activity_covered_by_dedicated_report_for_api_key_or_oauth() {
+    assert_eq!(
+        activity_source_has_dedicated_report("gemini"),
+        auth::gemini::has_api_key() || auth::gemini::has_cached_auth()
+    );
+}
+
+#[test]
 fn attach_activity_refreshes_openai_oauth_totals_even_on_error() {
     let label = "test-usage-summary-no-account";
     let mut report = ProviderUsage {

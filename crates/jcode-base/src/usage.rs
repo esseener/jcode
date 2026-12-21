@@ -494,6 +494,16 @@ fn enqueue_provider_usage_tasks(tasks: &mut tokio::task::JoinSet<Option<Provider
         total += 1;
     }
 
+    if auth::gemini::has_cached_auth() {
+        tasks.spawn(async {
+            fetch_gemini_oauth_usage_report().await.map(|mut report| {
+                attach_activity(&mut report, "gemini");
+                report
+            })
+        });
+        total += 1;
+    }
+
     if auth::cursor::has_cursor_native_auth() {
         tasks.spawn(async {
             fetch_cursor_usage_report().await.map(|mut report| {
@@ -532,7 +542,7 @@ fn activity_source_has_dedicated_report(source_key: &str) -> bool {
         "openrouter" => openrouter_api_key().is_some(),
         "copilot" => auth::copilot::has_copilot_credentials(),
         "antigravity" => auth::antigravity::official_cli_available(),
-        "gemini" => auth::gemini::has_api_key(),
+        "gemini" => auth::gemini::has_api_key() || auth::gemini::has_cached_auth(),
         "cursor" => auth::cursor::has_cursor_native_auth(),
         "jcode" => crate::subscription_catalog::configured_api_key().is_some(),
         _ => {
