@@ -21,6 +21,7 @@ mod disk_cache;
 mod display;
 mod flight;
 mod local_activity;
+mod magpie;
 mod model;
 mod openai_helpers;
 mod openai_reset;
@@ -339,7 +340,8 @@ where
     }
 
     let mut tasks = tokio::task::JoinSet::<Option<ProviderUsage>>::new();
-    let total = enqueue_provider_usage_tasks(&mut tasks);
+    let mut multi_tasks = tokio::task::JoinSet::<Vec<ProviderUsage>>::new();
+    let total = enqueue_provider_usage_tasks(&mut tasks) + magpie::enqueue(&mut multi_tasks);
 
     if total == 0 {
         sync_cached_usage_from_reports(&results, openai_generation).await;
@@ -357,10 +359,36 @@ where
     }
 
     let mut completed = 0usize;
-    while let Some(joined) = tasks.join_next().await {
-        completed += 1;
-        if let Ok(Some(report)) = joined {
-            upsert_provider_usage(&mut results, report);
+    while !tasks.is_empty() || !multi_tasks.is_empty() {
+        tokio::select! {
+            Some(joined) = tasks.join_next(), if !tasks.is_empty() => {
+                completed += 1;
+                if let Ok(Some(report)) = joined {
+                    upsert_provider_usage(&mut results, report);
+                }
+            }
+            Some(joined) = multi_tasks.join_next(), if !multi_tasks.is_empty() => {
+                completed += 1;
+                if let Ok(batch) = joined {
+                    let has_live_magpie = batch.iter().any(|report| {
+                        report
+                            .oauth_source_key
+                            .as_deref()
+                            .is_some_and(|key| key.starts_with("magpie:") && !key.ends_with(":fallback"))
+                    });
+                    if has_live_magpie {
+                        results.retain(|existing| {
+                            !existing
+                                .oauth_source_key
+                                .as_deref()
+                                .is_some_and(|key| key.starts_with("magpie:") && key.ends_with(":fallback"))
+                        });
+                    }
+                    for report in batch {
+                        upsert_provider_usage(&mut results, report);
+                    }
+                }
+            }
         }
 
         on_update(ProviderUsageProgress {
@@ -551,6 +579,9 @@ fn activity_source_has_dedicated_report(source_key: &str) -> bool {
             // reported twice and the generic entry wins with an empty snapshot.
             if source_key == format!("openai-compatible:{}", crate::auth::muse::PROFILE_ID) {
                 return crate::auth::muse::has_cached_auth();
+            }
+            if magpie::activity_source_is_magpie_profile(source_key) {
+                return true;
             }
             // Direct OpenAI-compatible profiles are reported by the API-key
             // module whenever their key is configured.

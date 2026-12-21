@@ -7,6 +7,16 @@ pub(super) fn refresh_cached_oauth_activity(reports: &mut [ProviderUsage]) {
         let Some(source_key) = report.oauth_source_key.clone() else {
             continue;
         };
+        if source_key.starts_with("magpie:") {
+            if let Some(used) = report.last_used_unix_secs {
+                report.extra_info.retain(|(key, _)| key != "Last used");
+                report.extra_info.push((
+                    "Last used".to_string(),
+                    crate::provider_activity::format_relative_age(used),
+                ));
+            }
+            continue;
+        }
         attach_activity(report, &source_key);
     }
 }
