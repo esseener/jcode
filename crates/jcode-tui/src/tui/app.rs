@@ -2560,6 +2560,7 @@ impl App {
                 expected_tokens,
                 read_tokens,
                 first_changed_message,
+                prefix_checked: Self::kv_cache_checked_prefix_unchanged(request),
             },
         )
     }

@@ -24,6 +24,7 @@ use transport::Agent;
 #[derive(Clone)]
 pub struct AntigravityProvider {
     model: Arc<RwLock<String>>,
+    swarm_mode: Arc<RwLock<bool>>,
     catalog: Arc<RwLock<CatalogSnapshot>>,
     refreshed: Arc<RwLock<Option<Instant>>>,
     agent: Arc<Mutex<Option<(String, std::path::PathBuf, Agent)>>>,
@@ -44,6 +45,7 @@ impl AntigravityProvider {
             model: Arc::new(RwLock::new(
                 jcode_env::var("JCODE_ANTIGRAVITY_MODEL").unwrap_or_else(|_| "default".into()),
             )),
+            swarm_mode: Arc::new(RwLock::new(false)),
             catalog: Arc::new(RwLock::new(CatalogSnapshot::default())),
             refreshed: Arc::new(RwLock::new(None)),
             agent: Arc::new(Mutex::new(None)),
@@ -54,6 +56,16 @@ impl AntigravityProvider {
             context_lost: Arc::new(RwLock::new(std::collections::HashSet::new())),
             #[cfg(test)]
             test_command: None,
+        }
+    }
+    fn effective_model_for_effort(&self) -> String {
+        let current = self.model();
+        if current.trim().is_empty() || current.eq_ignore_ascii_case("default") {
+            self.snapshot()
+                .default_model_id
+                .unwrap_or_else(|| current)
+        } else {
+            current
         }
     }
     fn snapshot(&self) -> CatalogSnapshot {
@@ -273,6 +285,11 @@ impl Provider for AntigravityProvider {
                     }
                     let (_, _, agent) = slot.as_mut().context("Missing ACP agent")?;
                     agent.validate_prompt(&task)?;
+                    tx.send(Ok(StreamEvent::ConnectionType {
+                        connection: "acp".into(),
+                    }))
+                    .await
+                    .context("ACP stream closed")?;
                     prompt_started = true;
                     agent.prompt(&model, &task, &tx).await
                 } => result
@@ -324,8 +341,85 @@ impl Provider for AntigravityProvider {
             !model.trim().is_empty(),
             "Antigravity model cannot be empty"
         );
+        *self.swarm_mode.write().unwrap_or_else(|e| e.into_inner()) = false;
         *self.model.write().unwrap_or_else(|e| e.into_inner()) = model.into();
         Ok(())
+    }
+    fn reasoning_effort(&self) -> Option<String> {
+        let effective = self.effective_model_for_effort();
+        if *self.swarm_mode.read().unwrap_or_else(|e| e.into_inner())
+            && !self.available_efforts().is_empty()
+        {
+            return Some("swarm".into());
+        }
+        jcode_provider_core::split_antigravity_model_effort(&effective)
+            .map(|(_, effort)| effort.to_string())
+    }
+    fn set_reasoning_effort(&self, effort: &str) -> Result<()> {
+        let requested = effort.trim().to_ascii_lowercase();
+        if requested.is_empty() || matches!(requested.as_str(), "default" | "auto") {
+            *self.swarm_mode.write().unwrap_or_else(|e| e.into_inner()) = false;
+            if let Some(default_id) = self.snapshot().default_model_id {
+                *self.model.write().unwrap_or_else(|e| e.into_inner()) = default_id;
+            }
+            return Ok(());
+        }
+        let available = self.available_efforts();
+        ensure!(
+            !available.is_empty(),
+            "Current Antigravity model '{}' does not expose reasoning effort variants",
+            self.effective_model_for_effort()
+        );
+        ensure!(
+            available.iter().any(|candidate| *candidate == requested),
+            "Unsupported Antigravity reasoning effort '{}'; expected {}",
+            effort,
+            available.join("|")
+        );
+        let effective = self.effective_model_for_effort();
+        let (base, _) = jcode_provider_core::split_antigravity_model_effort(&effective)
+            .with_context(|| {
+                format!(
+                    "Antigravity model '{effective}' does not map reasoning effort via model suffix"
+                )
+            })?;
+        let target_effort = if requested == "swarm" {
+            available
+                .iter()
+                .rev()
+                .copied()
+                .find(|candidate| *candidate != "swarm")
+                .context("Antigravity swarm mode requires a sibling effort model")?
+        } else {
+            requested.as_str()
+        };
+        let target_model = self
+            .snapshot()
+            .models
+            .iter()
+            .find_map(|entry| {
+                let (candidate_base, candidate_effort) =
+                    jcode_provider_core::split_antigravity_model_effort(&entry.id)?;
+                (candidate_base.eq_ignore_ascii_case(base) && candidate_effort == target_effort)
+                    .then(|| entry.id.clone())
+            })
+            .unwrap_or_else(|| format!("{base}-{target_effort}"));
+        // Switching effort updates the selected ACP model ID without dropping
+        // the live ACP subprocess/session; the next prompt sends session/set_model.
+        *self.swarm_mode.write().unwrap_or_else(|e| e.into_inner()) = requested == "swarm";
+        *self.model.write().unwrap_or_else(|e| e.into_inner()) = target_model;
+        Ok(())
+    }
+    fn available_efforts(&self) -> Vec<&'static str> {
+        let effective = self.effective_model_for_effort();
+        let snapshot = self.snapshot();
+        if !snapshot.models.is_empty() {
+            return jcode_provider_core::antigravity_efforts_from_catalog(
+                &effective,
+                snapshot.models.iter().map(|m| m.id.as_str()),
+            );
+        }
+        jcode_provider_core::inferred_reasoning_efforts(Some("antigravity"), Some(&effective))
     }
     fn handles_tools_internally(&self) -> bool {
         true
@@ -395,6 +489,9 @@ impl Provider for AntigravityProvider {
     fn fork(&self) -> Arc<dyn Provider> {
         Arc::new(Self {
             model: Arc::new(RwLock::new(self.model())),
+            swarm_mode: Arc::new(RwLock::new(
+                *self.swarm_mode.read().unwrap_or_else(|e| e.into_inner()),
+            )),
             catalog: self.catalog.clone(),
             refreshed: self.refreshed.clone(),
             agent: Arc::new(Mutex::new(None)),

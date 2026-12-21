@@ -1,4 +1,5 @@
 use super::*;
+#[cfg(unix)]
 use tokio_stream::StreamExt;
 
 #[test]
@@ -240,6 +241,10 @@ async fn subprocess_preserves_session_ignores_jcode_inputs_and_switches_models()
                 )
                 .await
                 .unwrap();
+            assert!(matches!(
+                stream.next().await.unwrap().unwrap(),
+                StreamEvent::ConnectionType { connection } if connection == "acp"
+            ));
             assert!(
                 matches!(stream.next().await.unwrap().unwrap(), StreamEvent::TextDelta(s) if s == task)
             );
@@ -335,6 +340,10 @@ async fn dropping_stream_kills_stalled_process_and_releases_session_mutex() {
         .complete(&[Message::user("stall")], &[], "", None)
         .await
         .unwrap();
+    assert!(matches!(
+        stream.next().await.unwrap().unwrap(),
+        StreamEvent::ConnectionType { connection } if connection == "acp"
+    ));
     assert!(matches!(
         stream.next().await.unwrap().unwrap(),
         StreamEvent::TextDelta(_)
@@ -580,4 +589,55 @@ fn prompt_usage_parses_canonical_aliases_and_never_fabricates_zero() {
     }));
     assert_eq!(zeroed.cache_read_tokens, Some(0));
     assert_eq!(zeroed.cache_write_tokens, Some(0));
+}
+
+#[test]
+fn reasoning_effort_discovers_and_switches_sibling_models_including_swarm() {
+    let provider = AntigravityProvider::new();
+    let (catalog, _) = transport::catalog(&json!({
+        "models": {
+            "currentModelId": "gemini-4-neon-low",
+            "availableModels": [
+                {"modelId": "gemini-4-neon-low"},
+                {"modelId": "gemini-4-neon-medium"},
+                {"modelId": "gemini-4-neon-high"},
+                {"modelId": "gemini-4-neon-xhigh"},
+                {"modelId": "gemini-3-flash"}
+            ]
+        }
+    }))
+    .unwrap();
+    provider.remember(catalog);
+    provider.set_model("default").unwrap();
+
+    assert_eq!(provider.reasoning_effort().as_deref(), Some("low"));
+    assert_eq!(
+        provider.available_efforts(),
+        vec!["low", "medium", "high", "xhigh", "swarm"]
+    );
+
+    provider.set_reasoning_effort("xhigh").unwrap();
+    assert_eq!(provider.model(), "gemini-4-neon-xhigh");
+    assert_eq!(provider.reasoning_effort().as_deref(), Some("xhigh"));
+
+    provider.set_reasoning_effort("swarm").unwrap();
+    assert_eq!(provider.model(), "gemini-4-neon-xhigh");
+    assert_eq!(provider.reasoning_effort().as_deref(), Some("swarm"));
+
+    let forked = provider.fork();
+    assert_eq!(forked.reasoning_effort().as_deref(), Some("swarm"));
+    forked.set_reasoning_effort("medium").unwrap();
+    assert_eq!(forked.model(), "gemini-4-neon-medium");
+    assert_eq!(forked.reasoning_effort().as_deref(), Some("medium"));
+    // Parent stays unchanged across fork.
+    assert_eq!(provider.reasoning_effort().as_deref(), Some("swarm"));
+
+    // Explicit model switch clears swarm mode even when switching to a sibling effort variant.
+    provider.set_model("gemini-4-neon-low").unwrap();
+    assert_eq!(provider.reasoning_effort().as_deref(), Some("low"));
+
+    provider.set_model("gemini-3-flash").unwrap();
+    assert_eq!(provider.reasoning_effort(), None);
+    assert!(provider.available_efforts().is_empty());
+    assert!(provider.set_reasoning_effort("high").is_err());
 }

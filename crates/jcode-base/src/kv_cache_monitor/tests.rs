@@ -889,3 +889,125 @@ fn stable_beyond_tolerance_drop_never_rebaselines() {
     }
     assert!(model.is_miss("deepseek", 100_000, 10_000));
 }
+
+#[test]
+fn estimated_ttl_exceeded_reports_past_not_within_and_mentions_expiry() {
+    let ctx = MissContext {
+        old_provider: "openrouter",
+        new_provider: "openrouter",
+        old_model: "agy-cli/gemini-4-neon",
+        new_model: "agy-cli/gemini-4-neon",
+        old_account: None,
+        new_account: None,
+        old_upstream: None,
+        new_upstream: None,
+        idle_secs: Some(600),
+        ttl_secs: Some(300),
+        ttl_is_estimate: true,
+        expected_tokens: 109_346,
+        read_tokens: 20_093,
+        first_changed_message: None,
+        prefix_checked: true,
+    };
+    let detail = describe_miss(MissReason::LowRead, &ctx);
+    assert!(
+        detail.contains("10m after the previous call, past estimated TTL 5m"),
+        "{detail}"
+    );
+    assert!(!detail.contains("within estimated TTL"), "{detail}");
+    assert!(detail.contains("likely cache expiry"), "{detail}");
+
+    let within_ctx = MissContext {
+        idle_secs: Some(120),
+        ..ctx
+    };
+    let within_detail = describe_miss(MissReason::LowRead, &within_ctx);
+    assert!(
+        within_detail.contains("2m after the previous call, within estimated TTL 5m"),
+        "{within_detail}"
+    );
+    assert!(
+        within_detail.contains("possible provider routing, eviction or cache-boundary differences"),
+        "{within_detail}"
+    );
+}
+
+#[test]
+fn unverified_prefix_detail_does_not_claim_prompt_prefix_checked() {
+    let ctx = MissContext {
+        old_provider: "antigravity",
+        new_provider: "antigravity",
+        old_model: "gemini-helium-xhigh",
+        new_model: "gemini-helium-xhigh",
+        old_account: None,
+        new_account: None,
+        old_upstream: None,
+        new_upstream: None,
+        idle_secs: Some(30),
+        ttl_secs: None,
+        ttl_is_estimate: false,
+        expected_tokens: 444_479,
+        read_tokens: 174_556,
+        first_changed_message: None,
+        prefix_checked: false,
+    };
+    let detail = describe_miss(MissReason::LowRead, &ctx);
+    assert!(
+        detail.contains("prompt prefix not locally verified"),
+        "{detail}"
+    );
+    assert!(
+        !detail.contains("system prompt, tools or message prefix"),
+        "{detail}"
+    );
+}
+
+#[test]
+fn model_switch_and_compaction_reset_tail_gap_regression_baseline() {
+    let mut openrouter_a = route();
+    openrouter_a.provider = "openrouter".into();
+    openrouter_a.model = "agy-cli/gemini-4-neon".into();
+
+    let mut openrouter_b = openrouter_a.clone();
+    openrouter_b.model = "opencode-go/muse-ember-1.1".into();
+
+    let mut monitor = KvCacheMonitor::new();
+    // Establish a high prev_read (200K) on model A.
+    monitor.begin_request(openrouter_a.clone(), sig(&[10]));
+    assert_eq!(monitor.finish_request(200_000, Some(200_000)), None);
+    monitor.begin_request(openrouter_a, sig(&[10, 11]));
+    assert_eq!(monitor.finish_request(205_000, Some(200_000)), None);
+
+    // Switch to model B with a smaller context (cold miss classified as ModelSwitch).
+    monitor.begin_request(openrouter_b.clone(), sig(&[10, 11, 12]));
+    let switch_miss = monitor
+        .finish_request(30_000, Some(0))
+        .expect("model switch miss");
+    assert_eq!(switch_miss.reason, MissReason::ModelSwitch);
+
+    // Next call on model B hits 29K of 30K: must not falsely trigger regression
+    // against model A's stale 200K prev_read.
+    monitor.begin_request(openrouter_b.clone(), sig(&[10, 11, 12, 13]));
+    assert_eq!(
+        monitor.finish_request(32_000, Some(29_000)),
+        None,
+        "stale prev_read from previous model must not poison new model"
+    );
+
+    // Native compaction drops the context from 200K to 25K and resets the tail model.
+    monitor.begin_request(openrouter_b.clone(), sig(&[10, 11, 12, 13, 14]));
+    assert_eq!(monitor.finish_request(200_000, Some(200_000)), None);
+    monitor.begin_request(openrouter_b.clone(), sig(&[10, 11, 12, 13, 14, 15]));
+    monitor.note_provider_compaction();
+    let compact_miss = monitor
+        .finish_request(25_000, Some(0))
+        .expect("compaction refresh");
+    assert_eq!(compact_miss.reason, MissReason::Compaction);
+
+    monitor.begin_request(openrouter_b, sig(&[10, 11, 12, 13, 14, 15, 16]));
+    assert_eq!(
+        monitor.finish_request(27_000, Some(24_500)),
+        None,
+        "stale pre-compaction prev_read must not poison post-compaction reads"
+    );
+}

@@ -559,14 +559,22 @@ pub struct MissContext<'a> {
     pub read_tokens: u64,
     /// Index of the first previously sent message that changed, when known.
     pub first_changed_message: Option<usize>,
+    /// Whether complete local system, tool, and prior-message fingerprints were
+    /// verified unchanged. When `false` (for example on server-managed agent
+    /// loops), miss descriptions must not claim that the prompt prefix was
+    /// locally verified.
+    pub prefix_checked: bool,
 }
 
 impl MissContext<'_> {
+    fn past_ttl(&self) -> bool {
+        self.idle_secs
+            .zip(self.ttl_secs)
+            .is_some_and(|(idle, ttl)| idle >= ttl)
+    }
+
     fn timing(&self) -> String {
-        let idle = self
-            .idle_secs
-            .map(|s| format!("{} after the previous call", format_duration_secs(s)));
-        let ttl = self.ttl_secs.map(|t| {
+        let ttl_label = |ttl| {
             format!(
                 "{}TTL {}",
                 if self.ttl_is_estimate {
@@ -574,13 +582,20 @@ impl MissContext<'_> {
                 } else {
                     ""
                 },
-                format_duration_secs(t)
+                format_duration_secs(ttl)
             )
-        });
-        match (idle, ttl) {
-            (Some(i), Some(t)) => format!("{i}, within {t}"),
-            (Some(i), None) => i,
-            (None, Some(t)) => t,
+        };
+        match (self.idle_secs, self.ttl_secs) {
+            (Some(idle), Some(ttl)) => {
+                let relation = if idle >= ttl { "past" } else { "within" };
+                format!(
+                    "{} after the previous call, {relation} {}",
+                    format_duration_secs(idle),
+                    ttl_label(ttl)
+                )
+            }
+            (Some(idle), None) => format!("{} after the previous call", format_duration_secs(idle)),
+            (None, Some(ttl)) => ttl_label(ttl),
             (None, None) => String::new(),
         }
     }
@@ -643,8 +658,18 @@ pub fn describe_miss(reason: MissReason, ctx: &MissContext<'_>) -> String {
             } else {
                 "provider, model"
             };
+            let prefix_clause = if ctx.prefix_checked {
+                format!("no detected change to {same}, system prompt, tools or message prefix")
+            } else {
+                format!("no detected change to {same} (prompt prefix not locally verified)")
+            };
+            let cause_clause = if ctx.past_ttl() {
+                "cause unconfirmed (likely cache expiry, or provider routing/eviction)"
+            } else {
+                "cause unconfirmed (possible provider routing, eviction or cache-boundary differences)"
+            };
             format!(
-                "provider read {read} of the {prefix}-token prefix{timing}; no detected change to {same}, system prompt, tools or message prefix; cause unconfirmed (possible provider routing, eviction or cache-boundary differences)"
+                "provider read {read} of the {prefix}-token prefix{timing}; {prefix_clause}; {cause_clause}"
             )
         }
     }
@@ -748,7 +773,24 @@ impl KvCacheMonitor {
             .baseline
             .as_ref()
             .and_then(|baseline| classify(baseline, &pending, read_tokens, &self.tail));
-        if let (Some(baseline), Some(read)) = (self.baseline.as_ref(), read_tokens) {
+        if miss.as_ref().is_some_and(|miss| {
+            matches!(
+                miss.reason,
+                MissReason::ProviderSwitch
+                    | MissReason::AccountSwitch
+                    | MissReason::ModelSwitch
+                    | MissReason::UpstreamSwitch
+                    | MissReason::Expired
+                    | MissReason::DailyRollover
+                    | MissReason::Compaction
+            )
+        }) {
+            // A legitimate cache-boundary reset (route/model/account switch,
+            // expiry, rollover, or compaction) invalidates the previous read
+            // baseline; carrying the old high `prev_read` forward would poison
+            // regression checks on the new smaller/rebuilt cache.
+            self.tail.reset();
+        } else if let (Some(baseline), Some(read)) = (self.baseline.as_ref(), read_tokens) {
             self.tail.observe(
                 &pending.route.provider,
                 baseline.reusable_cache_tokens,
@@ -798,6 +840,9 @@ fn classify(
             .map(|cause| cause.source.to_string())
     };
     let (old, new) = (&baseline.route, &pending.route);
+    let prefix_checked = pending
+        .signature
+        .checked_prefix_unchanged(&baseline.signature);
     let detail = describe_miss(
         reason,
         &MissContext {
@@ -825,6 +870,7 @@ fn classify(
                 .iter()
                 .zip(baseline.signature.message_hashes.iter())
                 .position(|(a, b)| a != b),
+            prefix_checked,
         },
     );
     let wire = pending.wire.diagnostics;
@@ -836,9 +882,7 @@ fn classify(
         reason,
         wire,
         prefix_unchanged: matches!(reason, MissReason::LowRead | MissReason::ZeroRead)
-            && pending
-                .signature
-                .checked_prefix_unchanged(&baseline.signature),
+            && prefix_checked,
         expected_tokens: expected,
         read_tokens,
         missed_tokens: missed,

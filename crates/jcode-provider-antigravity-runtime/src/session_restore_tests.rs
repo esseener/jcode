@@ -211,6 +211,10 @@ async fn cancelled_turn_reconnects_by_load_and_only_sends_next_input() {
         .complete(&[Message::user("stall")], &[], "", None)
         .await
         .unwrap();
+    assert!(matches!(
+        stream.next().await.unwrap().unwrap(),
+        StreamEvent::ConnectionType { connection } if connection == "acp"
+    ));
     assert!(
         matches!(stream.next().await.unwrap().unwrap(), StreamEvent::TextDelta(s) if s == "stall")
     );
