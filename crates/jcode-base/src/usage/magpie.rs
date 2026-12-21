@@ -16,8 +16,13 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 const MAGPIE_HTTP_TIMEOUT: Duration = Duration::from_secs(4);
+const MAGPIE_REFRESH_TIMEOUT: Duration = Duration::from_secs(15);
+const MAGPIE_DEFERRED_REFRESH_AGE_SECS: u64 = 300;
+const MAGPIE_MAX_REFRESH_TARGETS: usize = 3;
 const MAGPIE_DEFAULT_PORT: u16 = 3425;
 const MAX_NOTICE_CHARS: usize = 160;
+const FORCE_REFRESH_ENV: &str = "JCODE_USAGE_FORCE_REFRESH";
+const DEFERRED_CACHE_NOTICE: &str = "Cached by Magpie (deferred read); click Refresh to update.";
 
 #[derive(Debug, Clone)]
 pub(super) struct MagpieEndpoint {
@@ -60,6 +65,14 @@ struct MagpieQuotaEntry {
     #[serde(default)]
     read_error: Option<String>,
     #[serde(default)]
+    as_of: Option<String>,
+    #[serde(default)]
+    read_at: Option<String>,
+    #[serde(default)]
+    read_deferred: bool,
+    #[serde(default)]
+    read_when_asked: bool,
+    #[serde(default)]
     last_served_at: Option<String>,
     #[serde(default)]
     last: bool,
@@ -95,7 +108,6 @@ fn local_no_proxy_client() -> reqwest::Client {
             reqwest::Client::builder()
                 .no_proxy()
                 .connect_timeout(MAGPIE_HTTP_TIMEOUT)
-                .timeout(MAGPIE_HTTP_TIMEOUT)
                 .build()
                 .unwrap_or_else(|_| crate::provider::shared_http_client())
         })
@@ -146,6 +158,37 @@ pub(super) fn build_quotas_url(base_url: &str) -> Option<String> {
         return Some(format!("{trimmed}/v1/magpie/quotas"));
     }
     Some(format!("{trimmed}/magpie/quotas"))
+}
+
+pub(super) fn build_quotas_refresh_url(
+    quotas_url: &str,
+    provider: &str,
+    user: Option<&str>,
+) -> Option<String> {
+    let provider = provider.trim();
+    if provider.is_empty() {
+        return None;
+    }
+    let mut parsed = url::Url::parse(quotas_url.trim()).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+        return None;
+    }
+    let trimmed_path = parsed.path().trim_end_matches('/');
+    let refresh_path = if trimmed_path.ends_with("/refresh") {
+        trimmed_path.to_string()
+    } else {
+        format!("{trimmed_path}/refresh")
+    };
+    parsed.set_path(&refresh_path);
+    {
+        let mut pairs = parsed.query_pairs_mut();
+        pairs.clear();
+        pairs.append_pair("provider", provider);
+        if let Some(user) = user.map(str::trim).filter(|u| !u.is_empty()) {
+            pairs.append_pair("user", user);
+        }
+    }
+    Some(parsed.to_string())
 }
 
 fn resolve_profile_api_key(profile_name: &str, cfg: &NamedProviderConfig) -> Option<String> {
@@ -293,32 +336,94 @@ fn fallback_activity_reports(endpoint: &MagpieEndpoint) -> Vec<ProviderUsage> {
     reports
 }
 
-async fn fetch_endpoint_reports(endpoint: MagpieEndpoint) -> Vec<ProviderUsage> {
-    match fetch_magpie_quotas_raw(&endpoint).await {
-        Some(body) => {
-            let reports = parse_magpie_quotas_response(&endpoint.profile_name, &body);
-            if reports.is_empty() {
-                fallback_activity_reports(&endpoint)
-            } else {
-                reports
+fn force_refresh_enabled() -> bool {
+    jcode_env::var(FORCE_REFRESH_ENV)
+        .ok()
+        .is_some_and(|value| {
+            matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
+}
+
+fn parse_rfc3339_unix_secs(raw: Option<&str>) -> Option<u64> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|ts| chrono::DateTime::parse_from_rfc3339(ts).ok())
+        .map(|dt| dt.timestamp().max(0) as u64)
+}
+
+fn entry_snapshot_age_secs(entry: &MagpieQuotaEntry, now_unix_secs: u64) -> Option<u64> {
+    let ts = parse_rfc3339_unix_secs(entry.as_of.as_deref())
+        .or_else(|| parse_rfc3339_unix_secs(entry.read_at.as_deref()))?;
+    Some(now_unix_secs.saturating_sub(ts))
+}
+
+fn magpie_refresh_targets(
+    entries: &[MagpieQuotaEntry],
+    now_unix_secs: u64,
+    force_refresh: bool,
+) -> Vec<(String, Option<String>)> {
+    let mut targets: Vec<(String, Option<String>)> = Vec::new();
+    let mut seen: HashSet<(String, String)> = HashSet::new();
+    for entry in entries {
+        let provider = entry.provider.trim();
+        if provider.is_empty() {
+            continue;
+        }
+        // Never auto-refresh an account whose sign-in has an error/expiry:
+        // asking Magpie to renew it may open an interactive browser login.
+        if entry
+            .read_error
+            .as_deref()
+            .is_some_and(|err| !err.trim().is_empty())
+        {
+            continue;
+        }
+        let eligible = if force_refresh {
+            entry.read_deferred || entry.read_when_asked || entry.as_of.is_some()
+        } else {
+            entry.last
+                && entry.read_deferred
+                && entry.read_when_asked
+                && entry_snapshot_age_secs(entry, now_unix_secs)
+                    .is_none_or(|age| age >= MAGPIE_DEFERRED_REFRESH_AGE_SECS)
+        };
+        if !eligible {
+            continue;
+        }
+        let user = entry
+            .user
+            .as_deref()
+            .map(str::trim)
+            .filter(|u| !u.is_empty())
+            .map(str::to_string);
+        let dedup_key = (
+            provider.to_ascii_lowercase(),
+            user.as_deref().unwrap_or_default().to_ascii_lowercase(),
+        );
+        if seen.insert(dedup_key) {
+            targets.push((provider.to_string(), user));
+            if targets.len() >= MAGPIE_MAX_REFRESH_TARGETS {
+                break;
             }
         }
-        None => fallback_activity_reports(&endpoint),
+    }
+    targets
+}
+
+fn parse_magpie_entries(body: &str) -> Option<Vec<MagpieQuotaEntry>> {
+    match serde_json::from_str::<MagpieQuotasEnvelope>(body).ok()? {
+        MagpieQuotasEnvelope::Wrapped { data } => Some(data),
+        MagpieQuotasEnvelope::List(data) => Some(data),
     }
 }
 
-async fn fetch_magpie_quotas_raw(endpoint: &MagpieEndpoint) -> Option<String> {
-    let client = if crate::provider_catalog::api_base_uses_localhost(&endpoint.quotas_url) {
-        local_no_proxy_client()
-    } else {
-        crate::provider::shared_http_client()
-    };
-
-    let mut request = client
-        .get(&endpoint.quotas_url)
-        .header("Accept", "application/json")
-        .timeout(MAGPIE_HTTP_TIMEOUT);
-
+fn apply_endpoint_auth_and_headers(
+    mut request: reqwest::RequestBuilder,
+    endpoint: &MagpieEndpoint,
+) -> reqwest::RequestBuilder {
     match endpoint.auth {
         NamedProviderAuth::Bearer => {
             if let Some(key) = endpoint.api_key.as_deref() {
@@ -346,6 +451,83 @@ async fn fetch_magpie_quotas_raw(endpoint: &MagpieEndpoint) -> Option<String> {
             request = request.header(name, value);
         }
     }
+    request
+}
+
+async fn refresh_magpie_target(
+    endpoint: &MagpieEndpoint,
+    provider: &str,
+    user: Option<&str>,
+) -> bool {
+    let Some(refresh_url) = build_quotas_refresh_url(&endpoint.quotas_url, provider, user) else {
+        return false;
+    };
+    let client = if crate::provider_catalog::api_base_uses_localhost(&refresh_url) {
+        local_no_proxy_client()
+    } else {
+        crate::provider::shared_http_client()
+    };
+    let request = apply_endpoint_auth_and_headers(
+        client
+            .post(&refresh_url)
+            .header("Accept", "application/json")
+            .timeout(MAGPIE_REFRESH_TIMEOUT),
+        endpoint,
+    );
+    match request.send().await {
+        Ok(response) => response.status().is_success(),
+        Err(_) => false,
+    }
+}
+
+async fn fetch_endpoint_reports(endpoint: MagpieEndpoint) -> Vec<ProviderUsage> {
+    let Some(mut body) = fetch_magpie_quotas_raw(&endpoint).await else {
+        return fallback_activity_reports(&endpoint);
+    };
+    if let Some(entries) = parse_magpie_entries(&body) {
+        let now_unix_secs = chrono::Utc::now().timestamp().max(0) as u64;
+        let targets = magpie_refresh_targets(&entries, now_unix_secs, force_refresh_enabled());
+        if !targets.is_empty() {
+            let mut joins = tokio::task::JoinSet::new();
+            for (provider, user) in targets {
+                let ep = endpoint.clone();
+                joins.spawn(async move {
+                    refresh_magpie_target(&ep, &provider, user.as_deref()).await
+                });
+            }
+            let mut any_refreshed = false;
+            while let Some(joined) = joins.join_next().await {
+                if matches!(joined, Ok(true)) {
+                    any_refreshed = true;
+                }
+            }
+            if any_refreshed && let Some(fresh_body) = fetch_magpie_quotas_raw(&endpoint).await {
+                body = fresh_body;
+            }
+        }
+    }
+    let reports = parse_magpie_quotas_response(&endpoint.profile_name, &body);
+    if reports.is_empty() {
+        fallback_activity_reports(&endpoint)
+    } else {
+        reports
+    }
+}
+
+async fn fetch_magpie_quotas_raw(endpoint: &MagpieEndpoint) -> Option<String> {
+    let client = if crate::provider_catalog::api_base_uses_localhost(&endpoint.quotas_url) {
+        local_no_proxy_client()
+    } else {
+        crate::provider::shared_http_client()
+    };
+
+    let request = apply_endpoint_auth_and_headers(
+        client
+            .get(&endpoint.quotas_url)
+            .header("Accept", "application/json")
+            .timeout(MAGPIE_HTTP_TIMEOUT),
+        endpoint,
+    );
 
     let response = request.send().await.ok()?;
     if !response.status().is_success() {
@@ -463,13 +645,8 @@ fn map_window(window: &MagpieQuotaWindow) -> Option<UsageLimit> {
 }
 
 pub(super) fn parse_magpie_quotas_response(profile_name: &str, body: &str) -> Vec<ProviderUsage> {
-    let envelope = match serde_json::from_str::<MagpieQuotasEnvelope>(body) {
-        Ok(parsed) => parsed,
-        Err(_) => return Vec::new(),
-    };
-    let entries = match envelope {
-        MagpieQuotasEnvelope::Wrapped { data } => data,
-        MagpieQuotasEnvelope::List(data) => data,
+    let Some(entries) = parse_magpie_entries(body) else {
+        return Vec::new();
     };
 
     let mut reports = Vec::with_capacity(entries.len());
@@ -525,21 +702,26 @@ pub(super) fn parse_magpie_quotas_response(profile_name: &str, body: &str) -> Ve
         }
 
         let mut error = None;
+        let mut has_notice = false;
         if let Some(read_err) = entry.read_error.as_deref().and_then(summarize_read_error) {
             if limits.is_empty() && balance.is_none() {
                 error = Some(read_err);
             } else {
                 extra_info.push(("Notice".to_string(), read_err));
+                has_notice = true;
             }
         }
+        if let Some(cached_at) = parse_rfc3339_unix_secs(entry.as_of.as_deref()) {
+            extra_info.push((
+                "Cached snapshot".to_string(),
+                crate::provider_activity::format_relative_age(cached_at),
+            ));
+        }
+        if entry.read_deferred && !has_notice && error.is_none() {
+            extra_info.push(("Notice".to_string(), DEFERRED_CACHE_NOTICE.to_string()));
+        }
 
-        let last_used_unix_secs = entry
-            .last_served_at
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .and_then(|ts| chrono::DateTime::parse_from_rfc3339(ts).ok())
-            .map(|dt| dt.timestamp().max(0) as u64);
+        let last_used_unix_secs = parse_rfc3339_unix_secs(entry.last_served_at.as_deref());
         if let Some(used) = last_used_unix_secs {
             extra_info.push((
                 "Last used".to_string(),
@@ -738,5 +920,127 @@ mod tests {
 
         // Entry with readError and no limits/balance populates report.error.
         assert_eq!(reports[5].error.as_deref(), Some("token expired."));
+    }
+
+    #[test]
+    fn builds_magpie_refresh_urls_with_encoded_query() {
+        assert_eq!(
+            build_quotas_refresh_url(
+                "http://127.0.0.1:3425/v1/magpie/quotas",
+                "agy-cli",
+                Some("user+1@gmail.com"),
+            )
+            .as_deref(),
+            Some(
+                "http://127.0.0.1:3425/v1/magpie/quotas/refresh?provider=agy-cli&user=user%2B1%40gmail.com"
+            )
+        );
+        assert_eq!(
+            build_quotas_refresh_url("http://127.0.0.1:3425/v1/magpie/quotas", "agy-cli", None)
+                .as_deref(),
+            Some("http://127.0.0.1:3425/v1/magpie/quotas/refresh?provider=agy-cli")
+        );
+        assert_eq!(
+            build_quotas_refresh_url("http://127.0.0.1:3425/v1/magpie/quotas", "   ", None),
+            None
+        );
+    }
+
+    #[test]
+    fn selects_safe_deferred_refresh_targets_and_surfaces_cached_snapshot_metadata() {
+        let payload = r#"{
+          "data": [
+            {
+              "provider": "agy-cli",
+              "name": "Antigravity (local agy CLI)",
+              "user": "expired@gmail.com",
+              "windows": [{ "name": "Gemini · 7 days", "used": 99.5, "aside": true }],
+              "asOf": "2026-12-21T07:54:00Z",
+              "readDeferred": true,
+              "readWhenAsked": true,
+              "readError": "agy's sign-in is due to be renewed.",
+              "last": true
+            },
+            {
+              "provider": "agy-cli",
+              "name": "Antigravity (local agy CLI)",
+              "user": "active@gmail.com",
+              "windows": [{ "name": "Gemini · 7 days", "used": 50.1, "aside": true }],
+              "asOf": "2026-12-21T15:42:00Z",
+              "readDeferred": true,
+              "readWhenAsked": true,
+              "last": true
+            },
+            {
+              "provider": "agy-cli",
+              "name": "Antigravity (local agy CLI)",
+              "user": "fresh@gmail.com",
+              "windows": [{ "name": "Gemini · 7 days", "used": 51.0, "aside": true }],
+              "readAt": "2026-12-21T16:28:00Z",
+              "readDeferred": true,
+              "readWhenAsked": true,
+              "last": true
+            },
+            {
+              "provider": "agy-cli",
+              "name": "Antigravity (local agy CLI)",
+              "user": "idle@gmail.com",
+              "windows": [{ "name": "Gemini · 7 days", "used": 10.0, "aside": true }],
+              "asOf": "2026-12-21T15:00:00Z",
+              "readDeferred": true,
+              "readWhenAsked": true,
+              "last": false
+            }
+          ]
+        }"#;
+        let entries = parse_magpie_entries(payload).expect("entries parse");
+        let now = parse_rfc3339_unix_secs(Some("2026-12-21T16:30:00Z")).unwrap();
+
+        // Background poll refreshes only the stale, non-error, active deferred account.
+        let bg = magpie_refresh_targets(&entries, now, false);
+        assert_eq!(
+            bg,
+            vec![("agy-cli".to_string(), Some("active@gmail.com".to_string()))]
+        );
+
+        // Explicit manual refresh includes all non-error deferred/cached accounts,
+        // still skipping the expired sign-in account so no browser prompt pops up.
+        let manual = magpie_refresh_targets(&entries, now, true);
+        assert_eq!(
+            manual,
+            vec![
+                ("agy-cli".to_string(), Some("active@gmail.com".to_string())),
+                ("agy-cli".to_string(), Some("fresh@gmail.com".to_string())),
+                ("agy-cli".to_string(), Some("idle@gmail.com".to_string())),
+            ]
+        );
+
+        let reports = parse_magpie_quotas_response("magpie", payload);
+        // Active deferred entry surfaces both Cached snapshot age and deferred notice.
+        assert!(
+            reports[1]
+                .extra_info
+                .iter()
+                .any(|(k, v)| k == "Cached snapshot" && !v.is_empty())
+        );
+        assert!(
+            reports[1]
+                .extra_info
+                .iter()
+                .any(|(k, v)| k == "Notice" && v == DEFERRED_CACHE_NOTICE)
+        );
+        // Expired entry keeps its readError notice instead of overwriting with deferred notice.
+        assert!(
+            reports[0]
+                .extra_info
+                .iter()
+                .any(|(k, v)| k == "Notice" && v == "agy's sign-in is due to be renewed.")
+        );
+        assert!(
+            reports[0]
+                .extra_info
+                .iter()
+                .any(|(k, _)| k == "Cached snapshot")
+        );
     }
 }
