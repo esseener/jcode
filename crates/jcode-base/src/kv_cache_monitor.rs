@@ -68,11 +68,28 @@ pub fn min_missed_tokens_for_provider(provider: &str) -> u64 {
         IMPLICIT_RELAY_MIN_MISSED_TOKENS
     } else if provider.starts_with("openai") {
         OPENAI_MIN_MISSED_TOKENS
-    } else if provider.starts_with("antigravity") || provider.starts_with("gemini") {
+    } else if provider.starts_with("antigravity")
+        || provider.starts_with("gemini")
+        || is_agy_cli_identity(&provider)
+    {
         GEMINI_MIN_MISSED_TOKENS
     } else {
         IMPLICIT_RELAY_MIN_MISSED_TOKENS
     }
+}
+
+/// Local Antigravity CLI shims (`agy-cli`, `openai-compatible:agy-cli`, ...)
+/// sit in front of the same Gemini implicit cache as direct Gemini routes,
+/// so their tail gaps (~2K tokens, clustered at 2049 in production logs)
+/// must use the Gemini implicit-cache treatment, not the strict boundary.
+fn is_agy_cli_identity(provider: &str) -> bool {
+    let provider = provider.trim().to_ascii_lowercase();
+    provider == "agy"
+        || provider == "agy-cli"
+        || provider.starts_with("agy-")
+        || provider.contains(":agy-")
+        || provider.contains(":agy/")
+        || provider.contains("/agy-")
 }
 
 /// Providers whose prompt cache is implicit (automatic prefix caching). They
@@ -113,11 +130,15 @@ pub fn provider_caches_implicitly(provider: &str) -> bool {
     IMPLICIT_CACHE_KEYWORDS
         .iter()
         .any(|keyword| provider.contains(keyword))
+        || is_agy_cli_identity(&provider)
 }
 
 /// Clean tail gaps needed before the learned tolerance replaces the prior.
 const TAIL_GAP_MIN_SAMPLES: usize = 4;
 const TAIL_GAP_WINDOW: usize = 32;
+/// Consecutive flagged rounds with a stable, within-tolerance tail gap after
+/// which the gap is accepted as this provider's new normal boundary.
+const STABLE_REGRESSION_SAMPLES: u32 = 3;
 
 /// Learns the normal tail gap of an implicit-cache provider and flags only
 /// real losses:
@@ -131,6 +152,9 @@ pub struct TailGapModel {
     provider: String,
     gaps: std::collections::VecDeque<u64>,
     prev_read: Option<u64>,
+    /// Read level of consecutive flagged rounds (see [`TailGapModel::observe`]).
+    flagged_read: Option<u64>,
+    flagged_stable_count: u32,
 }
 
 impl TailGapModel {
@@ -193,23 +217,69 @@ impl TailGapModel {
     }
 
     /// Record a completed request. Flagged misses never train the model.
+    ///
+    /// Deadlock guard: the regression check in [`Self::is_miss`] compares
+    /// against `prev_read`, which a flagged round deliberately does not
+    /// lower. If a provider steps its cache boundary down once and then sits
+    /// at a new stable level (production: `expected=30380 read=28331`
+    /// repeated verbatim), every subsequent round re-fires the regression
+    /// forever and the gap is never learned. After
+    /// [`STABLE_REGRESSION_SAMPLES`] consecutive flagged rounds whose read
+    /// stays within ~1% of the first flagged read AND whose gap is within
+    /// normal tail tolerance, accept the new boundary: record the gap and
+    /// rebase `prev_read`. Zero reads and beyond-tolerance gaps never
+    /// re-baseline, so a stalled or collapsed cache keeps alarming.
     pub fn observe(&mut self, provider: &str, expected: u64, read: u64, flagged: bool) {
         if !self.same_provider(provider) {
             self.reset();
             self.provider = provider.to_string();
         }
+        if flagged {
+            let gap = expected.saturating_sub(read);
+            let proportional =
+                (expected / 33).min(MAX_PROPORTIONAL_TOLERANCE_TOKENS);
+            let within_tail =
+                read > 0 && gap <= self.tolerance(provider).max(proportional);
+            if within_tail {
+                let stable = self.flagged_read.is_some_and(|first| {
+                    first.abs_diff(read) <= (read / 100).max(256)
+                });
+                if stable {
+                    self.flagged_stable_count = self.flagged_stable_count.saturating_add(1);
+                } else {
+                    self.flagged_read = Some(read);
+                    self.flagged_stable_count = 1;
+                }
+                if self.flagged_stable_count >= STABLE_REGRESSION_SAMPLES {
+                    if provider_caches_implicitly(provider) {
+                        self.gaps.push_back(gap);
+                        if self.gaps.len() > TAIL_GAP_WINDOW {
+                            self.gaps.pop_front();
+                        }
+                    }
+                    self.prev_read = Some(read);
+                    self.flagged_read = None;
+                    self.flagged_stable_count = 0;
+                }
+            } else {
+                self.flagged_read = None;
+                self.flagged_stable_count = 0;
+            }
+            return;
+        }
+        self.flagged_read = None;
+        self.flagged_stable_count = 0;
         if !flagged && expected > 0 && provider_caches_implicitly(provider) {
             self.gaps.push_back(expected.saturating_sub(read));
             if self.gaps.len() > TAIL_GAP_WINDOW {
                 self.gaps.pop_front();
             }
         }
-        // A flagged (miss) round must not lower the regression baseline:
+        // An unflagged round must not lower the regression baseline below a
+        // healthy read:
         // its abnormally low read would make the next genuinely-regressed
         // read look normal by comparison.
-        if !flagged {
-            self.prev_read = Some(read);
-        }
+        self.prev_read = Some(read);
     }
 
     fn same_provider(&self, provider: &str) -> bool {

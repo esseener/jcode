@@ -84,8 +84,18 @@ impl ImageWindow {
 
 /// Apply only to a provider request snapshot, never to stored messages.
 pub fn compact_request_images(messages: &mut [Message]) {
+    let _ = compact_request_images_counted(messages);
+}
+
+/// Apply request-only image window compaction and return how many older images
+/// were omitted in this snapshot. Callers that track the count across turns
+/// can attribute a newly-triggered batch eviction to `image_window_compaction`
+/// instead of letting the KV cache monitor flag it as an unexplained prefix bug.
+pub fn compact_request_images_counted(messages: &mut [Message]) -> usize {
     let window = ImageWindow::scan(messages);
-    omit_oldest_images(messages, window.omitted - window.protected, |_| {
-        OMITTED.to_owned()
-    });
+    let to_omit = window.omitted.saturating_sub(window.protected);
+    if to_omit > 0 {
+        omit_oldest_images(messages, to_omit, |_| OMITTED.to_owned());
+    }
+    to_omit
 }

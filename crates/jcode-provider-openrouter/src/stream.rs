@@ -64,6 +64,13 @@ pub struct OpenRouterStream {
     reasoning_buffer: String,
     finish_reason: Option<String>,
     message_end_emitted: bool,
+    /// Cross-chunk merged cache counters. Some proxies emit usage in
+    /// several chunks and later chunks omit (or zero-stub) the cache
+    /// fields; downstream consumers treat the last TokenUsage as final,
+    /// so an absent field in a later chunk must not clear a real counter
+    /// reported earlier in the same response.
+    usage_cache_read_max: Option<u64>,
+    usage_cache_creation_max: Option<u64>,
 }
 
 #[derive(Default)]
@@ -97,6 +104,8 @@ impl OpenRouterStream {
             reasoning_buffer: String::new(),
             finish_reason: None,
             message_end_emitted: false,
+            usage_cache_read_max: None,
+            usage_cache_creation_max: None,
         }
     }
 
@@ -496,8 +505,14 @@ impl OpenRouterStream {
 
             // Extract usage if present
             if let Some(usage) = parsed.get("usage") {
-                let input_tokens = usage.get("prompt_tokens").and_then(|t| t.as_u64());
-                let output_tokens = usage.get("completion_tokens").and_then(|t| t.as_u64());
+                let input_tokens = usage
+                    .get("prompt_tokens")
+                    .and_then(|t| t.as_u64())
+                    .or_else(|| usage.get("input_tokens").and_then(|t| t.as_u64()));
+                let output_tokens = usage
+                    .get("completion_tokens")
+                    .and_then(|t| t.as_u64())
+                    .or_else(|| usage.get("output_tokens").and_then(|t| t.as_u64()));
 
                 // OpenRouter and relays return cached tokens in various formats:
                 // - "cached_tokens" (OpenRouter's unified field)
@@ -507,8 +522,10 @@ impl OpenRouterStream {
                 // - "cached_content_token_count" (Gemini-style, passed through)
                 // Relays may emit a stub `0` next to a real counter, so keep the
                 // maximum positive value instead of the first present field.
-                let cache_read_input_tokens = [
+                let chunk_cache_read = [
                     usage.get("cached_tokens").and_then(|t| t.as_u64()),
+                    usage.get("cached_input_tokens").and_then(|t| t.as_u64()),
+                    usage.get("cache_read_tokens").and_then(|t| t.as_u64()),
                     usage
                         .get("prompt_tokens_details")
                         .and_then(|d| d.get("cached_tokens"))
@@ -532,13 +549,18 @@ impl OpenRouterStream {
                 .reduce(u64::max);
 
                 // Cache creation tokens (Anthropic-style, passed through for some providers)
-                let cache_creation_input_tokens = [
+                let chunk_cache_creation = [
                     usage
                         .get("cache_creation_input_tokens")
                         .and_then(|t| t.as_u64()),
+                    usage.get("cache_write_tokens").and_then(|t| t.as_u64()),
                     usage
                         .get("prompt_tokens_details")
                         .and_then(|d| d.get("cache_write_tokens"))
+                        .and_then(|t| t.as_u64()),
+                    usage
+                        .get("prompt_tokens_details")
+                        .and_then(|d| d.get("cache_creation_input_tokens"))
                         .and_then(|t| t.as_u64()),
                     usage
                         .get("cache_write_input_tokens")
@@ -547,6 +569,22 @@ impl OpenRouterStream {
                 .into_iter()
                 .flatten()
                 .reduce(u64::max);
+
+                // Merge across chunks of this response: a later chunk that
+                // omits the cache fields (or stubs them with 0) must not
+                // erase a real counter from an earlier chunk.
+                if let Some(value) = chunk_cache_read {
+                    self.usage_cache_read_max = Some(
+                        self.usage_cache_read_max.map_or(value, |prev| prev.max(value)),
+                    );
+                }
+                let cache_read_input_tokens = self.usage_cache_read_max;
+                if let Some(value) = chunk_cache_creation {
+                    self.usage_cache_creation_max = Some(
+                        self.usage_cache_creation_max.map_or(value, |prev| prev.max(value)),
+                    );
+                }
+                let cache_creation_input_tokens = self.usage_cache_creation_max;
 
                 // Refresh cache pin when we see cache activity
                 if (cache_read_input_tokens.is_some() || cache_creation_input_tokens.is_some())

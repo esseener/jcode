@@ -188,6 +188,56 @@ fn cache_read_tokens_absent_is_none_and_explicit_zero_is_some() {
 }
 
 #[test]
+fn later_usage_chunk_without_cache_fields_does_not_clear_cache_read() {
+    let mut stream = test_stream();
+    stream.buffer = concat!(
+        "data: {\"usage\":{\"prompt_tokens\":1000,\"prompt_cache_hit_tokens\":800}}\n\n",
+        "data: {\"usage\":{\"prompt_tokens\":1000,\"completion_tokens\":5}}\n\n"
+    )
+    .to_string();
+    assert!(matches!(
+        stream.parse_next_event(),
+        Some(StreamEvent::TokenUsage {
+            cache_read_input_tokens: Some(800),
+            ..
+        })
+    ));
+    assert!(matches!(
+        stream.parse_next_event(),
+        Some(StreamEvent::TokenUsage {
+            input_tokens: Some(1000),
+            output_tokens: Some(5),
+            cache_read_input_tokens: Some(800),
+            ..
+        })
+    ));
+}
+
+#[test]
+fn later_zero_stub_cache_chunk_does_not_clear_cache_read() {
+    let mut stream = test_stream();
+    stream.buffer = concat!(
+        "data: {\"usage\":{\"prompt_tokens\":1000,\"prompt_cache_hit_tokens\":800}}\n\n",
+        "data: {\"usage\":{\"prompt_tokens\":1000,\"prompt_cache_hit_tokens\":0}}\n\n"
+    )
+    .to_string();
+    assert!(matches!(
+        stream.parse_next_event(),
+        Some(StreamEvent::TokenUsage {
+            cache_read_input_tokens: Some(800),
+            ..
+        })
+    ));
+    assert!(matches!(
+        stream.parse_next_event(),
+        Some(StreamEvent::TokenUsage {
+            cache_read_input_tokens: Some(800),
+            ..
+        })
+    ));
+}
+
+#[test]
 fn take_sse_event_splits_crlf_delimited_events() {
     let mut buffer = "data: a\r\n\r\ndata: b\r\n\r\n".to_string();
     assert_eq!(take_sse_event(&mut buffer).as_deref(), Some("data: a"));

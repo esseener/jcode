@@ -804,6 +804,12 @@ pub struct OpenRouterProvider {
     /// OpenCode (Zen / Go) endpoints, which require it for routing (issue #1167).
     /// Each provider instance (and each `fork()`) gets a fresh UUID.
     conversation_id: String,
+    /// Application session bound via `set_session_id`; when present it is
+    /// the sticky cache-routing key (like the OpenAI runtime's
+    /// `cache_session_id`), otherwise `conversation_id` is used. Forks
+    /// reset this so auxiliary (e.g. memory-model) calls on a fork do not
+    /// share the main conversation's cache route or canonical baseline.
+    session_cache_key: Arc<std::sync::RwLock<Option<String>>>,
     models_cache: Arc<RwLock<ModelsCache>>,
     model_catalog_refresh: Arc<Mutex<ModelCatalogRefreshState>>,
     /// Provider routing preferences
@@ -1435,6 +1441,7 @@ impl OpenRouterProvider {
             static_image_input_support,
             send_openrouter_headers: false,
             conversation_id: new_conversation_id(),
+                session_cache_key: Arc::new(std::sync::RwLock::new(None)),
             models_cache: Arc::new(RwLock::new(ModelsCache::default())),
             model_catalog_refresh: Arc::new(Mutex::new(ModelCatalogRefreshState::default())),
             provider_routing: Arc::new(RwLock::new(ProviderRouting::default())),
@@ -1677,6 +1684,7 @@ impl OpenRouterProvider {
             static_image_input_support: HashMap::new(),
             send_openrouter_headers,
             conversation_id: new_conversation_id(),
+                session_cache_key: Arc::new(std::sync::RwLock::new(None)),
             models_cache: Arc::new(RwLock::new(ModelsCache::default())),
             model_catalog_refresh: Arc::new(Mutex::new(ModelCatalogRefreshState::default())),
             provider_routing: Arc::new(RwLock::new(provider_routing)),
@@ -1734,6 +1742,7 @@ impl OpenRouterProvider {
             static_image_input_support: HashMap::new(),
             send_openrouter_headers: false,
             conversation_id: new_conversation_id(),
+                session_cache_key: Arc::new(std::sync::RwLock::new(None)),
             models_cache: Arc::new(RwLock::new(ModelsCache::default())),
             model_catalog_refresh: Arc::new(Mutex::new(ModelCatalogRefreshState::default())),
             provider_routing: Arc::new(RwLock::new(ProviderRouting::default())),
@@ -1783,6 +1792,7 @@ impl OpenRouterProvider {
             static_image_input_support: HashMap::new(),
             send_openrouter_headers: true,
             conversation_id: new_conversation_id(),
+                session_cache_key: Arc::new(std::sync::RwLock::new(None)),
             models_cache: Arc::new(RwLock::new(ModelsCache::default())),
             model_catalog_refresh: Arc::new(Mutex::new(ModelCatalogRefreshState::default())),
             provider_routing: Arc::new(RwLock::new(Self::parse_provider_routing())),
@@ -1990,6 +2000,7 @@ impl OpenRouterProvider {
                 static_image_input_support: HashMap::new(),
                 send_openrouter_headers: true,
                 conversation_id: new_conversation_id(),
+                session_cache_key: Arc::new(std::sync::RwLock::new(None)),
                 models_cache: Arc::new(RwLock::new(ModelsCache::default())),
                 model_catalog_refresh: Arc::new(Mutex::new(ModelCatalogRefreshState::default())),
                 provider_routing: Arc::new(RwLock::new(ProviderRouting::default())),
@@ -2756,6 +2767,15 @@ impl OpenRouterProvider {
     }
 
     async fn model_supports_cache(&self, model_id: &str) -> bool {
+        // Anthropic-family backends only cache when a `cache_control`
+        // breakpoint is present; there is no implicit caching to fall back
+        // on. Direct compatible catalogs frequently carry no pricing rows,
+        // so the pricing checks below would wrongly report `false` for
+        // Claude models served through magpie-style gateways and no
+        // breakpoint would ever be sent.
+        if model_id.to_ascii_lowercase().contains("claude") {
+            return true;
+        }
         // Check model-level pricing first
         if let Some(pricing) = self.model_pricing(model_id).await {
             let has_cache_read = pricing
@@ -2796,6 +2816,34 @@ impl OpenRouterProvider {
         }
 
         false
+    }
+
+    /// The sticky cache-routing key for this provider instance and the
+    /// source it came from: explicit env override, the resume/session id
+    /// bound for this call, the `set_session_id` binding, or finally the
+    /// per-instance conversation id. Forks reset the session binding, so
+    /// auxiliary calls on a fork route (and are diagnosed) separately from
+    /// the main conversation.
+    pub(crate) fn cache_routing_key_with_source(
+        &self,
+        resume_session_id: Option<&str>,
+    ) -> (String, &'static str) {
+        if let Some(env_key) = prompt_cache_key_env_override() {
+            return (env_key, "env");
+        }
+        if let Some(session) = resume_session_id.filter(|v| !v.trim().is_empty()) {
+            return (session.trim().to_string(), "resume_session");
+        }
+        if let Ok(guard) = self.session_cache_key.read()
+            && let Some(session) = guard.as_deref().filter(|v| !v.trim().is_empty())
+        {
+            return (session.trim().to_string(), "session");
+        }
+        (self.conversation_id.clone(), "conversation")
+    }
+
+    pub(crate) fn cache_routing_key(&self, resume_session_id: Option<&str>) -> String {
+        self.cache_routing_key_with_source(resume_session_id).0
     }
 }
 

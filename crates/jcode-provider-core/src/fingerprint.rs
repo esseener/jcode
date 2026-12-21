@@ -1,4 +1,5 @@
-use jcode_message_types::cache::WireInput;
+use jcode_message_types::StreamEvent;
+use jcode_message_types::cache::{CacheObservation, WireInput};
 use serde::Serialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
@@ -230,7 +231,7 @@ pub fn log_provider_canonical_input(
     tools: Option<&Value>,
     tool_count: Option<usize>,
     extra_fields: &[(&str, String)],
-) {
+) -> WireInput {
     let fingerprints = canonical_fingerprints(payload, items, system, tools);
     log_canonical_fingerprints(
         provider,
@@ -240,7 +241,18 @@ pub fn log_provider_canonical_input(
         items.len(),
         tool_count,
         extra_fields,
-    );
+    )
+}
+
+/// Wrap a canonical-input fingerprint as the stream event consumed by
+/// `KvCacheMonitor::observe_wire`. Providers should emit this once per
+/// actual request, before any response-derived events, so the daemon/TUI
+/// monitor can compare the provider-normalized prefix instead of relying
+/// only on the agent-level signature. The event is intentionally not a
+/// wire protocol event: consumers turn it into `CacheEvidence` and never
+/// forward raw hashes to clients.
+pub fn wire_observation_event(wire_input: WireInput) -> StreamEvent {
+    StreamEvent::CacheObservation(CacheObservation::Input(wire_input))
 }
 
 /// Log a borrowed canonical object without cloning its potentially large fields.

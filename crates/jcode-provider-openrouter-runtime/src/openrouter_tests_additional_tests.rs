@@ -58,6 +58,68 @@ fn cache_breakpoint_detaches_only_when_a_marker_is_missing() {
 }
 
 #[test]
+fn cache_breakpoint_marks_last_two_user_messages() {
+    let user = |text: &str| Message {
+        role: Role::User,
+        content: vec![ContentBlock::Text {
+            text: text.into(),
+            cache_control: None,
+        }]
+        .into(),
+        timestamp: None,
+        tool_duration_ms: None,
+    };
+    let mut request = vec![user("first"), user("second"), user("third")];
+    assert!(add_cache_breakpoint(&mut request));
+    let marked = |msg: &Message| {
+        matches!(
+            &msg.content[0],
+            ContentBlock::Text {
+                cache_control: Some(_),
+                ..
+            }
+        )
+    };
+    assert!(!marked(&request[0]), "older messages stay unmarked");
+    assert!(marked(&request[1]), "previous breakpoint retained one turn");
+    assert!(marked(&request[2]), "newest user message marked");
+}
+
+#[test]
+fn cache_routing_key_sources_in_priority_order() {
+    use jcode_provider_core::Provider as _;
+    let _lock = ENV_LOCK.lock();
+    let _env_key = EnvVarGuard::remove("JCODE_OPENROUTER_PROMPT_CACHE_KEY");
+    let provider = make_custom_compatible_provider();
+    let (key, source) = provider.cache_routing_key_with_source(None);
+    assert_eq!(source, "conversation");
+    assert_eq!(key, provider.conversation_id);
+
+    provider.set_session_id("session-from-app");
+    assert_eq!(
+        provider.cache_routing_key_with_source(None),
+        ("session-from-app".to_string(), "session")
+    );
+    // The resume id bound for a specific call wins over the stored binding.
+    assert_eq!(
+        provider.cache_routing_key_with_source(Some("resume-123")),
+        ("resume-123".to_string(), "resume_session")
+    );
+    provider.set_session_id("   ");
+    assert_eq!(
+        provider.cache_routing_key_with_source(None).0,
+        "session-from-app",
+        "blank session ids do not clobber the binding"
+    );
+
+    let _env_key = EnvVarGuard::set("JCODE_OPENROUTER_PROMPT_CACHE_KEY", "operator-key");
+    assert_eq!(
+        provider.cache_routing_key_with_source(Some("resume-123")),
+        ("operator-key".to_string(), "env")
+    );
+}
+
+#[test]
 fn test_has_credentials() {
     let _has_creds = OpenRouterProvider::has_credentials();
 }

@@ -163,6 +163,56 @@ fn per_provider_reactive_threshold_overrides_global() {
 }
 
 #[test]
+fn proactive_and_semantic_modes_respect_reactive_threshold_tokens() {
+    let _lock = crate::storage::lock_test_env();
+    let messages: Vec<_> = (0..20)
+        .map(|_| make_text_message(Role::User, "x"))
+        .collect();
+
+    for mode in [
+        crate::config::CompactionMode::Proactive,
+        crate::config::CompactionMode::Semantic,
+    ] {
+        let mut manager = CompactionManager::new().with_budget(524_288);
+        manager.compaction_config = crate::config::CompactionConfig::default();
+        manager.set_mode(mode.clone());
+        manager.compaction_config.reactive_threshold = 0.80;
+        manager.compaction_config.reactive_threshold_tokens = 220_000;
+        manager.compaction_config.proactive_floor = 0.40;
+        manager.compaction_config.proactive_floor_tokens = 150_000;
+        manager.compaction_config.lookahead_turns = 2;
+        manager.turns_since_last_compact = 10;
+        for _ in &messages {
+            manager.notify_message_added();
+        }
+
+        // Below projected threshold (170k + 2*10k = 190k < 220k): do not compact yet.
+        manager.token_history = [150_000, 160_000, 170_000].into_iter().collect();
+        manager.update_observed_input_tokens(170_000);
+        assert!(
+            !manager.should_compact_with(&messages),
+            "{mode:?} should stay below 220k target when projected is 190k"
+        );
+
+        // Projected crosses 220k (205k + 2*10k = 225k >= 220k), even though 205k is well below 80% of 524k.
+        manager.token_history = [185_000, 195_000, 205_000].into_iter().collect();
+        manager.update_observed_input_tokens(205_000);
+        assert!(
+            manager.should_compact_with(&messages),
+            "{mode:?} should project against reactive_threshold_tokens=220k instead of hardcoded 80% budget"
+        );
+
+        // Hard fallback: even when token history has too few samples for EWMA, crossing 220k still compacts.
+        manager.token_history.clear();
+        manager.update_observed_input_tokens(220_000);
+        assert!(
+            manager.should_compact_with(&messages),
+            "{mode:?} must not exceed reactive_threshold_tokens when history is sparse"
+        );
+    }
+}
+
+#[test]
 fn test_should_compact_uses_observed_tokens() {
     let mut manager = CompactionManager::new().with_budget(1_000);
 
@@ -264,6 +314,7 @@ async fn test_guard_below_80_does_nothing() {
 #[tokio::test]
 async fn test_guard_between_80_and_95_starts_background_only() {
     let mut manager = CompactionManager::new().with_budget(1_000);
+    manager.set_mode(crate::config::CompactionMode::Reactive);
     let mut messages = Vec::new();
     for i in 0..20 {
         messages.push(make_text_message(Role::User, &format!("msg {}", i)));

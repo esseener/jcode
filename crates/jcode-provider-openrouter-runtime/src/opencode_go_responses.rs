@@ -328,15 +328,49 @@ impl ResponsesStream {
                 if let Some(usage) = response.get("usage") {
                     let input_tokens = usage.get("input_tokens").and_then(Value::as_u64);
                     let output_tokens = usage.get("output_tokens").and_then(Value::as_u64);
-                    if input_tokens.is_some() || output_tokens.is_some() {
+                    // Compatible gateways report cache counters under the
+                    // same alias families as chat completions; take the
+                    // maximum positive value across all of them instead of
+                    // only OpenAI's nested detail, and never drop a
+                    // cache-only usage payload.
+                    let cache_read_input_tokens = [
+                        usage
+                            .get("input_tokens_details")
+                            .and_then(|details| details.get("cached_tokens"))
+                            .and_then(Value::as_u64),
+                        usage.get("cached_tokens").and_then(Value::as_u64),
+                        usage.get("cached_input_tokens").and_then(Value::as_u64),
+                        usage.get("cache_read_input_tokens").and_then(Value::as_u64),
+                        usage.get("cache_read_tokens").and_then(Value::as_u64),
+                        usage
+                            .get("prompt_cache_hit_tokens")
+                            .and_then(Value::as_u64),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .reduce(u64::max);
+                    let cache_creation_input_tokens = [
+                        usage
+                            .get("cache_creation_input_tokens")
+                            .and_then(Value::as_u64),
+                        usage.get("cache_write_tokens").and_then(Value::as_u64),
+                        usage
+                            .get("cache_write_input_tokens")
+                            .and_then(Value::as_u64),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .reduce(u64::max);
+                    if input_tokens.is_some()
+                        || output_tokens.is_some()
+                        || cache_read_input_tokens.is_some()
+                        || cache_creation_input_tokens.is_some()
+                    {
                         self.pending.push(StreamEvent::TokenUsage {
                             input_tokens,
                             output_tokens,
-                            cache_read_input_tokens: usage
-                                .get("input_tokens_details")
-                                .and_then(|details| details.get("cached_tokens"))
-                                .and_then(Value::as_u64),
-                            cache_creation_input_tokens: None,
+                            cache_read_input_tokens,
+                            cache_creation_input_tokens,
                         });
                     }
                 }
@@ -757,6 +791,23 @@ mod tests {
                 assert!(matches!(actual[4], StreamEvent::MessageEnd { .. }));
             }
         }
+    }
+
+    #[test]
+    fn completed_usage_reports_gateway_cache_aliases() {
+        let mut stream = ResponsesStream::new(futures::stream::empty());
+        stream.parse_event(
+            r#"{"type":"response.completed","response":{"usage":{"input_tokens":1000,"output_tokens":7,"prompt_cache_hit_tokens":640,"cache_creation_input_tokens":128}}}"#,
+        );
+        assert!(matches!(
+            stream.next_event(),
+            Some(StreamEvent::TokenUsage {
+                input_tokens: Some(1000),
+                output_tokens: Some(7),
+                cache_read_input_tokens: Some(640),
+                cache_creation_input_tokens: Some(128),
+            })
+        ));
     }
 
     #[test]

@@ -584,7 +584,7 @@ impl Provider for CursorCliProvider {
                 .ok_or_else(|| anyhow::anyhow!("canonical payload is missing prompt"))?,
         );
         let system_value = payload.get("system").filter(|value| !value.is_null());
-        jcode_provider_core::fingerprint::log_provider_canonical_input(
+        let wire_input = jcode_provider_core::fingerprint::log_provider_canonical_input(
             "cursor",
             &model,
             "cursor_cli_prompt",
@@ -618,6 +618,9 @@ impl Provider for CursorCliProvider {
             .clone();
 
         tokio::spawn(async move {
+            let _ = tx
+                .send(Ok(jcode_provider_core::wire_observation_event(wire_input)))
+                .await;
             let turn = run_native_text_command(
                 client,
                 tx.clone(),

@@ -1278,7 +1278,7 @@ fn log_anthropic_canonical_input(
     request: &ApiRequest,
     is_oauth: bool,
     split_prompt: bool,
-) {
+) -> jcode_message_types::cache::WireInput {
     let payload = anthropic_canonical_payload(request);
     let message_items = payload["messages"]
         .as_array()
@@ -1300,7 +1300,7 @@ fn log_anthropic_canonical_input(
             ("oauth", is_oauth.to_string()),
             ("split_prompt", split_prompt.to_string()),
         ],
-    );
+    )
 }
 
 fn anthropic_canonical_payload(request: &ApiRequest) -> Value {
@@ -1454,7 +1454,8 @@ impl Provider for AnthropicProvider {
             stream: true,
         };
 
-        log_anthropic_canonical_input(&model, "anthropic_messages", &request, is_oauth, false);
+        let wire_input =
+            log_anthropic_canonical_input(&model, "anthropic_messages", &request, is_oauth, false);
 
         jcode_base::logging::info(&format!(
             "Anthropic transport: HTTPS SSE stream (oauth={})",
@@ -1476,6 +1477,13 @@ impl Provider for AnthropicProvider {
         // Spawn task to handle streaming with retry logic.
         // This includes forced OAuth refresh on auth failures.
         tokio::spawn(async move {
+            if tx
+                .send(Ok(jcode_provider_core::wire_observation_event(wire_input)))
+                .await
+                .is_err()
+            {
+                return;
+            }
             if tx
                 .send(Ok(StreamEvent::ConnectionType {
                     connection: "https/sse".to_string(),
@@ -1924,7 +1932,13 @@ impl Provider for AnthropicProvider {
             stream: true,
         };
 
-        log_anthropic_canonical_input(&model, "anthropic_messages_split", &request, is_oauth, true);
+        let wire_input = log_anthropic_canonical_input(
+            &model,
+            "anthropic_messages_split",
+            &request,
+            is_oauth,
+            true,
+        );
 
         jcode_base::logging::info(&format!(
             "Anthropic transport: HTTPS SSE split stream (oauth={})",
@@ -1945,6 +1959,13 @@ impl Provider for AnthropicProvider {
 
         // Spawn task to handle streaming with retry logic
         tokio::spawn(async move {
+            if tx
+                .send(Ok(jcode_provider_core::wire_observation_event(wire_input)))
+                .await
+                .is_err()
+            {
+                return;
+            }
             if tx
                 .send(Ok(StreamEvent::ConnectionType {
                     connection: "https/sse".to_string(),

@@ -73,7 +73,7 @@ struct HardThresholdWait {
 mod active_char_estimate;
 use active_char_estimate::ActiveCharEstimate;
 mod image_history;
-pub use image_history::compact_request_images;
+pub use image_history::{compact_request_images, compact_request_images_counted};
 
 /// Manages background compaction of conversation context.
 ///
@@ -169,6 +169,11 @@ pub struct CompactionManager {
 
     /// Monotonic recency counter for the semantic embedding cache LRU.
     semantic_embed_cache_counter: u64,
+
+    /// Number of oldest images omitted in the previous `messages_for_api_with`
+    /// snapshot. When this count increases, the request-only image window just
+    /// evicted a batch of older screenshots to stay within the payload byte cap.
+    last_omitted_request_images: usize,
 }
 
 impl CompactionManager {
@@ -198,6 +203,7 @@ impl CompactionManager {
             embedding_history: VecDeque::with_capacity(EMBEDDING_HISTORY_WINDOW + 1),
             semantic_embed_cache: HashMap::with_capacity(SEMANTIC_EMBED_CACHE_CAPACITY),
             semantic_embed_cache_counter: 0,
+            last_omitted_request_images: 0,
         }
     }
 
@@ -570,19 +576,44 @@ impl CompactionManager {
 
     // ── Proactive mode trigger ──────────────────────────────────────────────
 
+    fn should_compact_reactively(&self, all_messages: &[Message]) -> bool {
+        let reactive_threshold = self.effective_reactive_threshold();
+        let reactive_threshold_tokens = self.effective_reactive_threshold_tokens();
+        self.pending_task.is_none()
+            && (self.context_usage_with(all_messages) >= reactive_threshold
+                || (reactive_threshold_tokens > 0
+                    && self.effective_token_count_with(all_messages) >= reactive_threshold_tokens))
+    }
+
+    fn effective_target_threshold_tokens(&self) -> f64 {
+        let budget = self.token_budget as f64;
+        let pct_threshold = self.effective_reactive_threshold() as f64 * budget;
+        let token_threshold = self.effective_reactive_threshold_tokens();
+        if token_threshold > 0 {
+            pct_threshold.min(token_threshold as f64)
+        } else {
+            pct_threshold
+        }
+    }
+
     /// Returns `true` if the proactive strategy thinks we should compact now.
     ///
     /// Uses an EWMA over the token history to project forward `lookahead_turns`
-    /// turns. If the projected token count would exceed the 80% threshold,
-    /// it's time to compact before we get there.
+    /// turns. If the projected token count would exceed the effective reactive
+    /// threshold (percentage or `reactive_threshold_tokens`, whichever is lower),
+    /// it's time to compact before we get there. Also falls back immediately
+    /// when actual usage already meets the reactive threshold so proactive mode
+    /// never compacts later than reactive mode.
     fn should_compact_proactively(&self, all_messages: &[Message]) -> bool {
+        if self.should_compact_reactively(all_messages) {
+            return true;
+        }
         if self.anti_signals_block(all_messages) {
             return false;
         }
 
         let cfg = &self.compaction_config;
-        let budget = self.token_budget as f64;
-        let threshold = COMPACTION_THRESHOLD as f64 * budget;
+        let threshold = self.effective_target_threshold_tokens();
 
         // Compute EWMA of per-turn token deltas.
         // We need at least 2 snapshots to get a delta.
@@ -598,9 +629,10 @@ impl CompactionManager {
             let delta = ((snapshots[i] as f64) - (snapshots[i - 1] as f64)).max(0.0);
             ewma_delta = alpha * delta + (1.0 - alpha) * ewma_delta;
         }
-        let Some(current) = snapshots.last().copied().map(|value| value as f64) else {
+        let Some(latest_snapshot) = snapshots.last().copied().map(|value| value as f64) else {
             return false;
         };
+        let current = latest_snapshot.max(self.effective_token_count_with(all_messages) as f64);
         let projected = current + ewma_delta * cfg.lookahead_turns as f64;
 
         crate::logging::info(&format!(
@@ -623,6 +655,9 @@ impl CompactionManager {
     ///
     /// Falls back to proactive logic if embeddings are unavailable.
     fn should_compact_semantic(&self, all_messages: &[Message]) -> bool {
+        if self.should_compact_reactively(all_messages) {
+            return true;
+        }
         if self.anti_signals_block(all_messages) {
             return false;
         }
@@ -938,14 +973,7 @@ impl CompactionManager {
         let active = self.active_messages(all_messages);
         match self.mode {
             CompactionMode::Reactive => {
-                let reactive_threshold = self.effective_reactive_threshold();
-                let reactive_threshold_tokens = self.effective_reactive_threshold_tokens();
-                self.pending_task.is_none()
-                    && (self.context_usage_with(all_messages) >= reactive_threshold
-                        || (reactive_threshold_tokens > 0
-                            && self.effective_token_count_with(all_messages)
-                                >= reactive_threshold_tokens))
-                    && active.len() > RECENT_TURNS_TO_KEEP
+                self.should_compact_reactively(all_messages) && active.len() > RECENT_TURNS_TO_KEEP
             }
             CompactionMode::Proactive => {
                 active.len() > RECENT_TURNS_TO_KEEP && self.should_compact_proactively(all_messages)
@@ -1375,7 +1403,23 @@ impl CompactionManager {
     /// Takes the full message list from the caller.
     pub fn messages_for_api_with(&mut self, all_messages: &[Message]) -> Vec<Message> {
         let mut messages = self.messages_for_continuation_with(all_messages);
-        compact_request_images(&mut messages);
+        let omitted = compact_request_images_counted(&mut messages);
+        if omitted > self.last_omitted_request_images {
+            let prev = self.last_omitted_request_images;
+            self.last_omitted_request_images = omitted;
+            crate::cache_invalidation::record(
+                "image_window_compaction",
+                &format!("omitted_images={omitted} prev={prev}"),
+            );
+            crate::logging::info(&format!(
+                "[compaction/images] Omitted {} oldest image(s) from request payload (prev={}) to stay within {} MiB budget",
+                omitted,
+                prev,
+                PAYLOAD_IMAGE_CHAR_BUDGET / (1024 * 1024)
+            ));
+        } else {
+            self.last_omitted_request_images = omitted;
+        }
         messages
     }
 

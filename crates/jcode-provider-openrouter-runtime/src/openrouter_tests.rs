@@ -1277,6 +1277,7 @@ fn make_provider() -> OpenRouterProvider {
         static_image_input_support: HashMap::new(),
         send_openrouter_headers: true,
         conversation_id: new_conversation_id(),
+        session_cache_key: Arc::new(std::sync::RwLock::new(None)),
         models_cache: Arc::new(RwLock::new(ModelsCache::default())),
         model_catalog_refresh: Arc::new(Mutex::new(ModelCatalogRefreshState::default())),
         endpoint_refresh: Arc::new(Mutex::new(EndpointRefreshTracker::default())),
@@ -1312,6 +1313,7 @@ fn make_custom_compatible_provider() -> OpenRouterProvider {
         static_image_input_support: HashMap::new(),
         send_openrouter_headers: false,
         conversation_id: new_conversation_id(),
+        session_cache_key: Arc::new(std::sync::RwLock::new(None)),
         models_cache: Arc::new(RwLock::new(ModelsCache::default())),
         model_catalog_refresh: Arc::new(Mutex::new(ModelCatalogRefreshState::default())),
         endpoint_refresh: Arc::new(Mutex::new(EndpointRefreshTracker::default())),
@@ -1349,6 +1351,44 @@ fn spawn_single_response_models_server(body: &'static str) -> (String, mpsc::Rec
     (format!("http://{addr}/v1"), request_rx)
 }
 
+pub(super) fn read_full_http_request(stream: &mut std::net::TcpStream) -> String {
+    let mut bytes = Vec::with_capacity(16384);
+    let mut buf = [0u8; 8192];
+    let mut expected_total: Option<usize> = None;
+    loop {
+        match stream.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                bytes.extend_from_slice(&buf[..n]);
+                if expected_total.is_none()
+                    && let Some(end) = bytes.windows(4).position(|part| part == b"\r\n\r\n")
+                {
+                    let headers = String::from_utf8_lossy(&bytes[..end]).to_ascii_lowercase();
+                    let content_length = headers
+                        .lines()
+                        .find_map(|line| line.strip_prefix("content-length:"))
+                        .and_then(|value| value.trim().parse::<usize>().ok())
+                        .unwrap_or(0);
+                    expected_total = Some(end + 4 + content_length);
+                }
+                if expected_total.is_some_and(|total| bytes.len() >= total) {
+                    break;
+                }
+            }
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                break;
+            }
+            Err(_) => break,
+        }
+    }
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
 fn spawn_single_response_chat_server() -> (String, mpsc::Receiver<String>) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind fake provider server");
     let addr = listener.local_addr().expect("fake provider addr");
@@ -1359,9 +1399,7 @@ fn spawn_single_response_chat_server() -> (String, mpsc::Receiver<String>) {
         stream
             .set_read_timeout(Some(Duration::from_secs(2)))
             .expect("set read timeout");
-        let mut request = vec![0u8; 16384];
-        let n = stream.read(&mut request).unwrap_or(0);
-        let request = String::from_utf8_lossy(&request[..n]).into_owned();
+        let request = read_full_http_request(&mut stream);
         let _ = request_tx.send(request);
 
         let body = "data: [DONE]\n\n";
@@ -1664,6 +1702,7 @@ fn direct_deepseek_chat_request_sends_reasoning_effort() {
         supports_model_catalog: false,
         send_openrouter_headers: false,
         conversation_id: new_conversation_id(),
+        session_cache_key: Arc::new(std::sync::RwLock::new(None)),
         ..make_custom_compatible_provider()
     };
     provider
@@ -1774,6 +1813,7 @@ fn direct_openai_compatible_chat_request_preserves_max_reasoning_effort() {
         supports_model_catalog: false,
         send_openrouter_headers: false,
         conversation_id: new_conversation_id(),
+        session_cache_key: Arc::new(std::sync::RwLock::new(None)),
         ..make_custom_compatible_provider()
     };
     provider
@@ -1847,6 +1887,7 @@ fn openai_compatible_model_catalog_refresh_calls_models_endpoint_and_updates_dis
         static_models: vec!["static-login-flow-fallback".to_string()],
         send_openrouter_headers: false,
         conversation_id: new_conversation_id(),
+        session_cache_key: Arc::new(std::sync::RwLock::new(None)),
         ..make_custom_compatible_provider()
     };
 
@@ -1897,6 +1938,7 @@ fn openai_compatible_model_catalog_refresh_calls_models_endpoint_and_updates_dis
         reasoning_effort_support: None,
         send_openrouter_headers: false,
         conversation_id: new_conversation_id(),
+        session_cache_key: Arc::new(std::sync::RwLock::new(None)),
         ..make_custom_compatible_provider()
     };
     assert_eq!(fresh_provider.context_window(), 131_072);
@@ -1936,6 +1978,7 @@ fn built_in_openai_compatible_static_models_drop_out_after_live_catalog() {
         static_models: vec!["gpt-oss-120b".to_string(), "zai-glm-4.7".to_string()],
         send_openrouter_headers: false,
         conversation_id: new_conversation_id(),
+        session_cache_key: Arc::new(std::sync::RwLock::new(None)),
         ..make_custom_compatible_provider()
     };
 
@@ -1966,6 +2009,7 @@ fn direct_openai_compatible_static_models_are_marked_as_fallback_before_live_cat
         static_models: vec!["minimax-m2.7".to_string()],
         send_openrouter_headers: false,
         conversation_id: new_conversation_id(),
+        session_cache_key: Arc::new(std::sync::RwLock::new(None)),
         ..make_custom_compatible_provider()
     };
 
@@ -1992,6 +2036,7 @@ fn cerebras_live_catalog_models_are_selectable_on_explicit_switch() {
         static_models: vec!["gpt-oss-120b".to_string()],
         send_openrouter_headers: false,
         conversation_id: new_conversation_id(),
+        session_cache_key: Arc::new(std::sync::RwLock::new(None)),
         ..make_custom_compatible_provider()
     };
 

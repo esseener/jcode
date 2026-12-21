@@ -1336,36 +1336,40 @@ impl Agent {
                 }
             }
 
-            if usage_input.is_some()
+            let has_reported_usage = usage_input.is_some()
                 || usage_output.is_some()
                 || usage_cache_read.is_some()
-                || usage_cache_creation.is_some()
-            {
-                // All snapshots with output were already published live.
-                if usage_output.is_none() {
-                    let _ = event_tx.send(ServerEvent::TokenUsage {
-                        input: usage_input.unwrap_or(0),
-                        output: 0,
-                        cache_read_input: usage_cache_read,
-                        cache_creation_input: usage_cache_creation,
-                        effective_budget: Some(self.effective_context_budget().await),
-                    });
-                }
-                // Native compaction is applied and announced below, after
-                // usage. Attribute this response's cache refresh now using
-                // evidence from the completed stream, not the later event or
-                // a heuristic based on a smaller prompt. RetryRollback clears
-                // this item, so discarded attempts cannot explain a real miss.
-                if openai_native_compaction.is_some() {
-                    self.kv_cache_monitor.note_provider_compaction();
-                }
-                if let Some(miss) = self.finish_kv_cache_monitor_request(
-                    usage_input.unwrap_or(0),
-                    usage_cache_read,
-                    usage_cache_creation,
-                ) {
-                    let _ = event_tx.send(miss);
-                }
+                || usage_cache_creation.is_some();
+            // All snapshots with output were already published live.
+            if has_reported_usage && usage_output.is_none() {
+                let _ = event_tx.send(ServerEvent::TokenUsage {
+                    input: usage_input.unwrap_or(0),
+                    output: 0,
+                    cache_read_input: usage_cache_read,
+                    cache_creation_input: usage_cache_creation,
+                    effective_budget: Some(self.effective_context_budget().await),
+                });
+            }
+            // Native compaction is applied and announced below, after
+            // usage. Attribute this response's cache refresh now using
+            // evidence from the completed stream, not the later event or
+            // a heuristic based on a smaller prompt. RetryRollback clears
+            // this item, so discarded attempts cannot explain a real miss.
+            if openai_native_compaction.is_some() {
+                self.kv_cache_monitor.note_provider_compaction();
+            }
+            // Always finish the monitor for a completed stream, even when
+            // the provider reported no usage counters at all (native ACP):
+            // this consumes the pending request and leaves a
+            // `usage_not_reported` daemon record instead of silently
+            // carrying stale pending state into the next API call. A
+            // missing cache_read still never classifies as a miss.
+            if let Some(miss) = self.finish_kv_cache_monitor_request(
+                usage_input,
+                usage_cache_read,
+                usage_cache_creation,
+            ) {
+                let _ = event_tx.send(miss);
             }
 
             // Store usage for debug queries

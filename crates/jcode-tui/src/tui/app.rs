@@ -2606,7 +2606,14 @@ impl App {
             return KvCacheMissReason::Expired;
         }
 
-        if let (Some(previous), Some(current)) = (&baseline.signature, &request.signature) {
+        // Native agent-loop requests are one-message deltas against
+        // server-side session state; their empty system/tools hashes and
+        // ever-changing single message hash carry no prefix evidence and
+        // must not be classified as a harness change. Route/account/model
+        // switches above (and provider wire evidence below) still apply.
+        let incremental_delta = Self::kv_cache_request_is_incremental_delta(request);
+        if !incremental_delta {
+            if let (Some(previous), Some(current)) = (&baseline.signature, &request.signature) {
             if previous.system_static_hash != current.system_static_hash {
                 return KvCacheMissReason::HarnessSystemChanged;
             }
@@ -2614,6 +2621,7 @@ impl App {
                 || previous.tool_count != current.tool_count
             {
                 return KvCacheMissReason::HarnessToolsChanged;
+            }
             }
         }
 
@@ -2624,7 +2632,7 @@ impl App {
             Some(MissReason::PrefixChanged) => return KvCacheMissReason::HarnessPrefixChanged,
             _ => {}
         }
-        if request.baseline_messages_prefix_matches == Some(false) {
+        if !incremental_delta && request.baseline_messages_prefix_matches == Some(false) {
             return KvCacheMissReason::HarnessPrefixChanged;
         }
 

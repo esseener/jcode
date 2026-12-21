@@ -1176,7 +1176,7 @@ impl Provider for BedrockProvider {
             "supports_vision": info.supports_vision,
             "inference_config_present": inference_config.is_some(),
         });
-        jcode_provider_core::log_provider_canonical_input(
+        let wire_input = jcode_provider_core::log_provider_canonical_input(
             "bedrock",
             &model,
             "bedrock_converse_logical",
@@ -1196,6 +1196,13 @@ impl Provider for BedrockProvider {
         );
         let (tx, rx) = mpsc::channel::<Result<StreamEvent>>(64);
         tokio::spawn(async move {
+            if tx
+                .send(Ok(jcode_provider_core::wire_observation_event(wire_input)))
+                .await
+                .is_err()
+            {
+                return;
+            }
             let mut req = client
                 .converse_stream()
                 .model_id(model.clone())

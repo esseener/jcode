@@ -279,7 +279,7 @@ impl Provider for GeminiProvider {
             }
 
             let mut thinking_mode = GeminiThinkingRequestMode::Full;
-            let (response, envelope) = loop {
+            let (response, envelope, wire_input) = loop {
                 match provider
                     .stream_generate_content(
                         &state,
@@ -347,6 +347,13 @@ impl Provider for GeminiProvider {
                 }
             };
 
+            if tx
+                .send(Ok(jcode_provider_core::wire_observation_event(wire_input)))
+                .await
+                .is_err()
+            {
+                return;
+            }
             if tx
                 .send(Ok(StreamEvent::ServingRoute {
                     model: model.clone(),

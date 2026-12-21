@@ -81,16 +81,37 @@ pub(super) fn kv_cache_request_event(
     // when the provider reports a cache miss for some unrelated reason.
     // Borrow definitions rather than cloning potentially large MCP schemas.
     let eager_tools: Vec<_> = tools.iter().filter(|tool| !tool.defer_loading).collect();
-    let (tools_hash, tools_json_chars) = json_hash_and_len(&eager_tools);
-    let (messages_hash, message_hashes) = projected_message_hashes(messages);
+    let (mut tools_hash, tools_json_chars) = json_hash_and_len(&eager_tools);
+    let (mut messages_hash, mut message_hashes) = projected_message_hashes(messages);
     let (ephemeral_fingerprint, ephemeral_chars) = json_hash_and_len(ephemeral_messages);
     let ephemeral_hash = if ephemeral_messages.is_empty() {
         None
     } else {
         Some(ephemeral_fingerprint)
     };
+    // Native agent-loop providers (Antigravity ACP) send only the latest
+    // user task: no system prompt, no tools, one message, no ephemeral
+    // additions. That signature is a delta against server-side session
+    // state, not a transcript prefix. Zero the hashes (counts/chars are
+    // kept so the delta shape stays recognisable in logs) so neither the
+    // daemon monitor nor any client can fabricate a per-turn
+    // `prefix_changed` by diffing two unrelated deltas.
+    let incremental_delta = system_static.is_empty()
+        && eager_tools.is_empty()
+        && ephemeral_messages.is_empty()
+        && messages.len() <= 1;
+    let system_static_hash = if incremental_delta {
+        0
+    } else {
+        stable_hash_str(system_static)
+    };
+    if incremental_delta {
+        tools_hash = 0;
+        messages_hash = 0;
+        message_hashes.clear();
+    }
     ServerEvent::KvCacheRequest {
-        system_static_hash: stable_hash_str(system_static),
+        system_static_hash,
         tools_hash,
         messages_hash,
         message_hashes,

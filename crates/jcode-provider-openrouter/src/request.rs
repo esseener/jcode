@@ -47,6 +47,19 @@ fn orphan_tool_output_to_user_message(
 /// tool-call repair, and reasoning-content compatibility do not type-check inside
 /// `jcode-base` on every provider edit. The runtime rejects unsupported videos
 /// before dispatching to this or any alternate request builder.
+///
+/// Diagnostics from building chat messages, for cache-prefix forensics.
+/// `dropped_orphaned_tool_outputs` counts only outputs genuinely lost
+/// (empty or synthetic-missing text) in the final re-ordering pass. Tool
+/// outputs consumed by their assistant call are re-emitted next to it and
+/// are NOT dropped; real outputs whose call did not survive are recovered
+/// as user messages instead of being silently discarded.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ChatMessagesDiagnostics {
+    pub dropped_orphaned_tool_outputs: usize,
+    pub recovered_orphaned_tool_outputs: usize,
+}
+
 pub fn build_chat_messages(
     messages: &[Message],
     system: &str,
@@ -54,6 +67,23 @@ pub fn build_chat_messages(
     include_reasoning_content: bool,
     allow_image_input: bool,
 ) -> Vec<Value> {
+    build_chat_messages_with_diagnostics(
+        messages,
+        system,
+        allow_reasoning,
+        include_reasoning_content,
+        allow_image_input,
+    )
+    .0
+}
+
+pub fn build_chat_messages_with_diagnostics(
+    messages: &[Message],
+    system: &str,
+    allow_reasoning: bool,
+    include_reasoning_content: bool,
+    allow_image_input: bool,
+) -> (Vec<Value>, ChatMessagesDiagnostics) {
     // Build messages in OpenAI format
     let mut api_messages = Vec::new();
 
@@ -96,6 +126,10 @@ pub fn build_chat_messages(
     let mut skipped_results = 0usize;
     let mut tool_calls_seen: HashSet<String> = HashSet::new();
     let mut pending_tool_results: HashMap<String, String> = HashMap::new();
+    // Insertion order of pending results, so orphans recovered at the end
+    // keep chronological order (append-only stable) instead of id order,
+    // which would reshuffle the tail whenever a new orphan arrives.
+    let mut pending_tool_result_order: Vec<String> = Vec::new();
     let mut used_tool_results: HashSet<String> = HashSet::new();
 
     // Convert messages
@@ -183,6 +217,7 @@ pub fn build_chat_messages(
                             } else if pending_tool_results.contains_key(tool_use_id) {
                                 skipped_results += 1;
                             } else {
+                                pending_tool_result_order.push(tool_use_id.clone());
                                 pending_tool_results.insert(tool_use_id.clone(), output);
                                 delayed_results += 1;
                             }
@@ -345,11 +380,11 @@ pub fn build_chat_messages(
 
     let mut rewritten_pending_orphans = 0usize;
     if !pending_tool_results.is_empty() {
-        let mut pending_entries: Vec<(String, String)> = std::mem::take(&mut pending_tool_results)
-            .into_iter()
-            .collect();
-        pending_entries.sort_by(|a, b| a.0.cmp(&b.0));
-        for (tool_use_id, output) in pending_entries {
+        let mut pending_map = std::mem::take(&mut pending_tool_results);
+        for tool_use_id in std::mem::take(&mut pending_tool_result_order) {
+            let Some(output) = pending_map.remove(&tool_use_id) else {
+                continue;
+            };
             if let Some(message) =
                 orphan_tool_output_to_user_message(&tool_use_id, &output, &missing_output)
             {
@@ -488,7 +523,11 @@ pub fn build_chat_messages(
     }
 
     if !missing_after.is_empty() {
-        for id in missing_after.iter() {
+        // HashSet iteration order is randomized per process; sort so the
+        // appended synthetic outputs are deterministic across requests.
+        let mut missing_sorted: Vec<&String> = missing_after.iter().collect();
+        missing_sorted.sort();
+        for id in missing_sorted {
             api_messages.push(serde_json::json!({
                 "role": "tool",
                 "tool_call_id": id,
@@ -502,9 +541,12 @@ pub fn build_chat_messages(
     }
 
     // Final pass: ensure tool outputs immediately follow assistant tool calls.
-    let mut tool_output_map: HashMap<String, VecDeque<Value>> = HashMap::new();
+    // Each queued output carries its original position so genuine leftovers
+    // (outputs whose call did not survive, e.g. after compaction) can be
+    // recovered in their original relative order instead of being dropped.
+    let mut tool_output_map: HashMap<String, VecDeque<(usize, Value)>> = HashMap::new();
     let mut missing_tool_outputs: HashMap<String, Value> = HashMap::new();
-    for msg in &api_messages {
+    for (seq, msg) in api_messages.iter().enumerate() {
         if msg.get("role").and_then(|v| v.as_str()) == Some("tool")
             && let Some(id) = msg.get("tool_call_id").and_then(|v| v.as_str())
         {
@@ -521,14 +563,13 @@ pub fn build_chat_messages(
                 tool_output_map
                     .entry(id.to_string())
                     .or_default()
-                    .push_back(msg.clone());
+                    .push_back((seq, msg.clone()));
             }
         }
     }
 
     let mut reordered: Vec<Value> = Vec::with_capacity(api_messages.len());
     let mut injected_ordered = 0usize;
-    let mut dropped_orphans = 0usize;
 
     for msg in api_messages.into_iter() {
         let role = msg.get("role").and_then(|v| v.as_str()).unwrap_or("");
@@ -545,6 +586,7 @@ pub fn build_chat_messages(
                         if let Some(tool_msg) = tool_output_map
                             .get_mut(id)
                             .and_then(VecDeque::pop_front)
+                            .map(|(_seq, tool_msg)| tool_msg)
                             .or_else(|| missing_tool_outputs.get(id).cloned())
                         {
                             reordered.push(tool_msg);
@@ -563,11 +605,40 @@ pub fn build_chat_messages(
         }
 
         if role == "tool" {
-            dropped_orphans += 1;
+            // Consumed tool outputs were already re-emitted next to their
+            // assistant call above; any leftovers are recovered below.
+            // Counting this encounter as a drop reported every tool output
+            // in the history as dropped on every request.
             continue;
         }
 
         reordered.push(msg);
+    }
+
+    let mut recovered_orphans = 0usize;
+    let mut dropped_orphans = 0usize;
+    let mut leftovers: Vec<(usize, Value)> = tool_output_map
+        .into_values()
+        .flat_map(|queue| queue)
+        .collect();
+    leftovers.sort_by_key(|(seq, _)| *seq);
+    for (_seq, tool_msg) in leftovers {
+        let tool_use_id = tool_msg
+            .get("tool_call_id")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let content = tool_msg
+            .get("content")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if let Some(message) =
+            orphan_tool_output_to_user_message(tool_use_id, content, &missing_output)
+        {
+            reordered.push(message);
+            recovered_orphans += 1;
+        } else {
+            dropped_orphans += 1;
+        }
     }
 
     api_messages = reordered;
@@ -578,6 +649,12 @@ pub fn build_chat_messages(
             injected_ordered
         ));
     }
+    if recovered_orphans > 0 {
+        jcode_logging::info(&format!(
+            "[openrouter] Recovered {} orphaned tool output(s) during re-ordering",
+            recovered_orphans
+        ));
+    }
     if dropped_orphans > 0 {
         jcode_logging::info(&format!(
             "[openrouter] Dropped {} orphaned tool output(s) during re-ordering",
@@ -585,7 +662,13 @@ pub fn build_chat_messages(
         ));
     }
 
-    api_messages
+    (
+        api_messages,
+        ChatMessagesDiagnostics {
+            dropped_orphaned_tool_outputs: dropped_orphans,
+            recovered_orphaned_tool_outputs: recovered_orphans,
+        },
+    )
 }
 
 #[cfg(test)]
@@ -668,6 +751,50 @@ mod request_tests {
                 "role": "user",
                 "content": "[Recovered orphaned tool output: call_orphan]\norphan result"
             })]
+        );
+    }
+
+    #[test]
+    fn consumed_tool_outputs_are_not_counted_as_dropped_orphans() {
+        use super::build_chat_messages_with_diagnostics;
+        let mut messages = Vec::new();
+        for i in 0..5 {
+            messages.extend(tool_call(&format!("call_{i}"), &format!("output {i}")));
+        }
+        let (api_messages, diagnostics) =
+            build_chat_messages_with_diagnostics(&messages, "", false, false, false);
+        assert_eq!(diagnostics.dropped_orphaned_tool_outputs, 0);
+        assert_eq!(diagnostics.recovered_orphaned_tool_outputs, 0);
+        let outputs: Vec<&str> = api_messages
+            .iter()
+            .filter(|message| message["role"] == "tool")
+            .map(|message| message["content"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            outputs,
+            ["output 0", "output 1", "output 2", "output 3", "output 4"]
+        );
+    }
+
+    #[test]
+    fn delayed_orphans_recover_in_chronological_not_id_order() {
+        use super::build_chat_messages_with_diagnostics;
+        let messages = vec![
+            Message::tool_result("call_zeta", "first orphan", false),
+            Message::tool_result("call_alpha", "second orphan", false),
+        ];
+        let (api_messages, _diagnostics) =
+            build_chat_messages_with_diagnostics(&messages, "", false, false, false);
+        let contents: Vec<&str> = api_messages
+            .iter()
+            .map(|message| message["content"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            contents,
+            [
+                "[Recovered orphaned tool output: call_zeta]\nfirst orphan",
+                "[Recovered orphaned tool output: call_alpha]\nsecond orphan",
+            ]
         );
     }
 

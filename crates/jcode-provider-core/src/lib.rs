@@ -50,7 +50,9 @@ pub use fallback_pick::{
     pick_next_fallback_route, pick_next_fallback_route_with_options, rank_fallback_routes,
     route_pool_key, route_pool_key_for_provider,
 };
-pub use fingerprint::{log_provider_canonical_input, stable_hash_json, stable_hash_str};
+pub use fingerprint::{
+    log_provider_canonical_input, stable_hash_json, stable_hash_str, wire_observation_event,
+};
 pub use models::{
     ALL_CLAUDE_MODELS, ALL_OPENAI_MODELS, CHATGPT_WEB_MODEL, DEFAULT_CLAUDE_MODEL,
     DEFAULT_CONTEXT_LIMIT, DEFAULT_OPENAI_MODEL, ModelCapabilities, OPENAI_API_ONLY_PRO_MODELS,

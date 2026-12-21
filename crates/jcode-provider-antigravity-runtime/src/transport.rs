@@ -226,15 +226,24 @@ impl Agent {
             .context("ACP prompt omitted stopReason")?;
         // Some ACP agents report optional per-turn counters. Never derive them
         // from usage_update, which measures occupied context instead.
-        let usage = &result["usage"];
-        let input_tokens = usage["inputTokens"].as_u64();
-        let output_tokens = usage["outputTokens"].as_u64();
-        if input_tokens.is_some() || output_tokens.is_some() {
+        let usage = prompt_usage(&result);
+        if usage.reported() {
             tx.send(Ok(StreamEvent::TokenUsage {
-                input_tokens,
-                output_tokens,
-                cache_read_input_tokens: usage["cachedReadTokens"].as_u64(),
-                cache_creation_input_tokens: usage["cachedWriteTokens"].as_u64(),
+                input_tokens: usage.input_tokens,
+                output_tokens: usage.output_tokens,
+                cache_read_input_tokens: usage.cache_read_tokens,
+                cache_creation_input_tokens: usage.cache_write_tokens,
+            }))
+            .await
+            .context("ACP stream closed")?;
+        } else {
+            // The real `agy acp` normally answers session/prompt with only a
+            // stopReason. Silence here used to surface downstream as a
+            // fabricated cache_read=0; say explicitly that cache telemetry
+            // is unknown (not zero) so logs/TUI stop conflating the two.
+            tx.send(Ok(StreamEvent::StatusDetail {
+                detail: "Antigravity ACP reported no per-turn usage; cache read/write unknown (not zero)"
+                    .into(),
             }))
             .await
             .context("ACP stream closed")?;
@@ -245,6 +254,55 @@ impl Agent {
         .await
         .context("ACP stream closed")?;
         Ok(())
+    }
+}
+
+/// Per-turn counters from an ACP `session/prompt` result. Canonical ACP field
+/// names come first; snake_case and Gemini-style aliases are accepted because
+/// vendor agents diverge, but a missing counter stays `None` (unknown), never
+/// a fabricated zero. `usage_update` notifications are deliberately not used:
+/// they report occupied context, not billable input/output/cache tokens.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(super) struct PromptUsage {
+    pub input_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+    pub cache_read_tokens: Option<u64>,
+    pub cache_write_tokens: Option<u64>,
+}
+
+impl PromptUsage {
+    pub(super) fn reported(&self) -> bool {
+        self.input_tokens.is_some()
+            || self.output_tokens.is_some()
+            || self.cache_read_tokens.is_some()
+            || self.cache_write_tokens.is_some()
+    }
+}
+
+fn usage_field<'a>(usage: &'a Value, result: &'a Value, keys: &[&str]) -> Option<u64> {
+    keys.iter()
+        .find_map(|key| usage[key].as_u64().or_else(|| result[key].as_u64()))
+}
+
+pub(super) fn prompt_usage(result: &Value) -> PromptUsage {
+    let usage = &result["usage"];
+    let pick = |keys: &[&str]| usage_field(usage, result, keys);
+    PromptUsage {
+        input_tokens: pick(&["inputTokens", "input_tokens"]),
+        output_tokens: pick(&["outputTokens", "output_tokens"]),
+        cache_read_tokens: pick(&[
+            "cachedReadTokens",
+            "cacheReadTokens",
+            "cached_read_tokens",
+            "cache_read_input_tokens",
+            "cachedContentTokenCount",
+        ]),
+        cache_write_tokens: pick(&[
+            "cachedWriteTokens",
+            "cacheWriteTokens",
+            "cached_write_tokens",
+            "cache_creation_input_tokens",
+        ]),
     }
 }
 

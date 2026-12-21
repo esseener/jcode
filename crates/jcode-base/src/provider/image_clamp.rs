@@ -6,7 +6,7 @@
 //! | images in request | max edge per image |
 //! | ------------------ | ------------------ |
 //! | `> 20`             | `2000px`           |
-//! | `<= 20`            | `8000px`           |
+//! | `<= 20`            | `2000px` (jcode constant cap) |
 //!
 //! jcode previously only enforced a 20 MB byte cap when reading images and
 //! never clamped pixel dimensions, so a session that accumulated more than ~20
@@ -154,8 +154,14 @@ pub(crate) fn filter_unsupported_outbound_images(
 pub(crate) const MANY_IMAGE_THRESHOLD: usize = 20;
 /// Per-image max edge when a request carries `> MANY_IMAGE_THRESHOLD` images.
 const MANY_IMAGE_MAX_EDGE: u32 = 2000;
-/// Per-image max edge when a request carries `<= MANY_IMAGE_THRESHOLD` images.
-const FEW_IMAGE_MAX_EDGE: u32 = 8000;
+/// Constant per-image max edge, independent of total image count. A
+/// count-dependent cap retroactively re-encodes every earlier oversized
+/// image when the threshold is crossed mid-session, rewriting the cached
+/// prefix from the first such image onward (production: adding two
+/// screenshots shrank one request by ~4.1MB with no compaction and zeroed
+/// a 383K KV cache). One constant cap keeps each image's wire form stable
+/// from its first request.
+const IMAGE_MAX_EDGE: u32 = MANY_IMAGE_MAX_EDGE;
 /// Hard per-image base64 byte cap enforced by Anthropic's Messages API. Any
 /// single image whose base64 string is larger than this is rejected outright.
 const IMAGE_BASE64_BYTE_LIMIT: usize = 10 * 1024 * 1024;
@@ -164,7 +170,7 @@ const IMAGE_BASE64_BYTE_LIMIT: usize = 10 * 1024 * 1024;
 const IMAGE_BASE64_BYTE_TARGET: usize = 9 * 1024 * 1024;
 
 /// Inspect `messages` and, if any `ContentBlock::Image` exceeds the per-image
-/// edge limit implied by the total image count, or the per-image base64 byte
+/// edge limit, or the per-image base64 byte
 /// cap, return a clamped clone of the messages. Returns `None` when no
 /// downscaling is required so the common path avoids cloning the (potentially
 /// large) message vector.
@@ -178,11 +184,10 @@ pub(crate) fn clamp_outbound_images(messages: &[Message]) -> Option<Vec<Message>
         return None;
     }
 
-    let max_edge = if image_count > MANY_IMAGE_THRESHOLD {
-        MANY_IMAGE_MAX_EDGE
-    } else {
-        FEW_IMAGE_MAX_EDGE
-    };
+    // Constant regardless of `image_count` (see `IMAGE_MAX_EDGE`): a
+    // count-dependent cap retroactively rewrites history and busts the
+    // provider KV cache for the whole session.
+    let max_edge = IMAGE_MAX_EDGE;
 
     // Cheap pre-scan: the base64 byte check is just a string length, the
     // dimension probe is header-only, and the media-type sniff only reads a
@@ -264,9 +269,9 @@ pub(super) fn preflight_probe(media: &str, data: Option<&str>, baseline: bool) -
     let Some(data) = data else { return false };
     data.len() > IMAGE_BASE64_BYTE_LIMIT
         || if baseline {
-            image_exceeds_edge(data, 8000) || format_needs_fix(media, data)
+            image_exceeds_edge(data, IMAGE_MAX_EDGE) || format_needs_fix(media, data)
         } else {
-            decoded_image_needs_change(media, data, 8000)
+            decoded_image_needs_change(media, data, IMAGE_MAX_EDGE)
         }
 }
 
@@ -718,11 +723,45 @@ mod tests {
     }
 
     #[test]
-    fn single_large_image_uses_few_image_limit() {
-        // One image, larger than the many-image cap (2000) but under the
-        // few-image cap (8000): must NOT be downscaled.
+    fn single_large_image_clamps_to_constant_edge() {
+        // Regression: the cap must not depend on total image count. A single
+        // 3000px image previously escaped clamping (8000px few-image cap)
+        // and was retroactively re-encoded to 2000px once the session
+        // crossed 20 images, rewriting the cached prefix from that image
+        // onward. It must clamp identically regardless of count.
         let messages = vec![image_message(encode_png(3000, 1000))];
-        assert!(clamp_outbound_images(&messages).is_none());
+        let clamped = clamp_outbound_images(&messages).expect("3000px exceeds constant cap");
+        if let ContentBlock::Image { data, .. } = &clamped[0].content[0] {
+            let (w, h) = dims(data);
+            assert_eq!(w, 2000);
+            assert!((666..=667).contains(&h), "unexpected height {h}");
+        } else {
+            panic!("expected image block");
+        }
+    }
+
+    #[test]
+    fn image_clamp_is_independent_of_total_image_count() {
+        // The same historical image must serialize identically whether it is
+        // the only image or one of many: otherwise appending a new
+        // screenshot rewrites earlier messages and busts the KV cache.
+        let solo = clamp_outbound_images(&[image_message(encode_png(3000, 1500))])
+            .expect("solo image clamps");
+        let many: Vec<Message> = (0..21)
+            .map(|_| image_message(encode_png(3000, 1500)))
+            .collect();
+        let many = clamp_outbound_images(&many).expect("many images clamp");
+        let solo_data = match &solo[0].content[0] {
+            ContentBlock::Image { data, .. } => data.clone(),
+            other => panic!("expected image block, got {other:?}"),
+        };
+        assert_eq!(many.len(), 21);
+        for message in &many {
+            match &message.content[0] {
+                ContentBlock::Image { data, .. } => assert_eq!(*data, solo_data),
+                other => panic!("expected image block, got {other:?}"),
+            }
+        }
     }
 
     #[test]
@@ -744,15 +783,15 @@ mod tests {
     }
 
     #[test]
-    fn few_images_clamp_to_8000() {
+    fn single_huge_image_clamps_to_constant_edge() {
         let messages = vec![image_message(encode_png(9000, 3000))];
         let clamped = clamp_outbound_images(&messages).expect("should clamp oversized image");
         if let ContentBlock::Image { data, .. } = &clamped[0].content[0] {
             let (w, h) = dims(data);
-            assert!(w <= 8000 && h <= 8000);
-            assert_eq!(w, 8000);
-            // 9000x3000 -> 8000 wide, height rounds to nearest.
-            assert!((2666..=2667).contains(&h), "unexpected height {h}");
+            assert!(w <= 2000 && h <= 2000);
+            assert_eq!(w, 2000);
+            // 9000x3000 -> 2000 wide, height rounds to nearest.
+            assert!((666..=667).contains(&h), "unexpected height {h}");
         }
     }
 

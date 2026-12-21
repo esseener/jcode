@@ -243,10 +243,17 @@ async fn subprocess_preserves_session_ignores_jcode_inputs_and_switches_models()
             assert!(
                 matches!(stream.next().await.unwrap().unwrap(), StreamEvent::TextDelta(s) if s == task)
             );
-            assert!(matches!(
-                stream.next().await.unwrap().unwrap(),
-                StreamEvent::MessageEnd { .. }
-            ));
+            // The synthetic agent reports no usage block, so a StatusDetail
+            // ("cache telemetry unknown, not zero") precedes MessageEnd.
+            loop {
+                match stream.next().await.unwrap().unwrap() {
+                    StreamEvent::MessageEnd { .. } => break,
+                    StreamEvent::StatusDetail { detail } => {
+                        assert!(detail.contains("no per-turn usage"), "{detail}");
+                    }
+                    other => panic!("unexpected event {other:?}"),
+                }
+            }
             assert!(stream.next().await.is_none());
             provider
                 .set_model(if task == "first" {
@@ -537,4 +544,40 @@ async fn application_session_and_working_directory_bindings_are_isolated() {
             .count(),
         3
     );
+}
+#[test]
+fn prompt_usage_parses_canonical_aliases_and_never_fabricates_zero() {
+    // Canonical ACP shape (synthetic `agy` used by session_restore_tests).
+    let usage = transport::prompt_usage(&json!({
+        "stopReason":"end_turn",
+        "usage":{"inputTokens":21,"outputTokens":6,"cachedReadTokens":8}
+    }));
+    assert_eq!(
+        usage,
+        transport::PromptUsage {
+            input_tokens: Some(21),
+            output_tokens: Some(6),
+            cache_read_tokens: Some(8),
+            cache_write_tokens: None,
+        }
+    );
+    assert!(usage.reported());
+    // Snake-case / Gemini-style aliases some vendor agents emit instead.
+    let aliased = transport::prompt_usage(&json!({
+        "usage":{"input_tokens":10,"output_tokens":2,
+                 "cachedContentTokenCount":7,"cacheWriteTokens":3}
+    }));
+    assert_eq!(aliased.cache_read_tokens, Some(7));
+    assert_eq!(aliased.cache_write_tokens, Some(3));
+    // Real `agy acp` shape observed in production logs: stopReason only.
+    // Every counter must stay unknown, never a fabricated zero read/write.
+    let silent = transport::prompt_usage(&json!({"stopReason":"end_turn"}));
+    assert_eq!(silent, transport::PromptUsage::default());
+    assert!(!silent.reported());
+    // Explicit zeroes are reported zeroes and must survive as Some(0).
+    let zeroed = transport::prompt_usage(&json!({
+        "usage":{"inputTokens":5,"outputTokens":1,"cachedReadTokens":0,"cachedWriteTokens":0}
+    }));
+    assert_eq!(zeroed.cache_read_tokens, Some(0));
+    assert_eq!(zeroed.cache_write_tokens, Some(0));
 }

@@ -65,6 +65,9 @@ impl App {
             _ if generation_matches == Some(false) => "cache_generation_changed",
             _ if route_matches == Some(false) => "route_metadata_changed",
             _ if request.wire().changed().is_some() => "wire_prefix_changed",
+            _ if Self::kv_cache_request_is_incremental_delta(request) => {
+                "incremental_session_state"
+            }
             _ if static_prefix_matches == Some(false)
                 || request.baseline_messages_prefix_matches == Some(false) =>
             {

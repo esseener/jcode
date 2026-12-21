@@ -583,7 +583,15 @@ impl Agent {
 
     pub(super) async fn tool_definitions(&mut self) -> Vec<ToolDefinition> {
         use crate::tool::Tool;
+        // Whether a snapshot was already locked before this call. Post-lock
+        // appends below (inline_html / clock) are evaluated from live state
+        // on every call; freezing the ones present at build time into the
+        // snapshot keeps the sent list identical to the locked list, so a
+        // later client toggle does not silently rewrite `tools_hash`
+        // mid-session at the same tool count.
+        let had_locked_snapshot = self.locked_tools.is_some();
         let mut tools = self.cached_tool_definitions().await;
+        let mut appended: Vec<ToolDefinition> = Vec::new();
         // Apply after the locked snapshot so another client resuming this
         // session neither inherits nor misses the issuing client's renderer.
         use crate::tool::inline_html;
@@ -591,7 +599,7 @@ impl Agent {
             && self.validate_tool_allowed(inline_html::NAME).is_ok()
             && !tools.iter().any(|tool| tool.name == inline_html::NAME)
         {
-            tools.push(inline_html::InlineHtml.to_definition());
+            appended.push(inline_html::InlineHtml.to_definition());
         }
         // Offer the client clock for Persistent, including API sessions that
         // can no longer add hosted tools after compaction. The provider drops
@@ -601,9 +609,39 @@ impl Agent {
             && self.validate_tool_allowed("clock").is_ok()
             && !tools.iter().any(|tool| tool.name == "clock")
         {
-            tools.push(crate::tool::clock::Clock.to_definition());
+            appended.push(crate::tool::clock::Clock.to_definition());
+        }
+        if !appended.is_empty() {
+            if !had_locked_snapshot {
+                // This call (re)built and locked the snapshot: fold the
+                // appends into it so subsequent calls return them from the
+                // locked list instead of re-deriving them from live state.
+                if let Some(locked) = &mut self.locked_tools {
+                    for tool in &appended {
+                        if !locked.iter().any(|existing| existing.name == tool.name) {
+                            locked.push(tool.clone());
+                        }
+                    }
+                }
+            }
+            tools.extend(appended);
         }
         tools
+    }
+
+    /// Deterministic FNV-1a fingerprint of a tool list (names, descriptions,
+    /// schemas, defer flags) for lock-time logging. When a rebuilt snapshot
+    /// after a restore changes the provider `tools_hash` at the same tool
+    /// count, comparing fingerprints across locks pinpoints that the change
+    /// happened at rebuild time rather than mid-session.
+    pub(crate) fn tool_list_fingerprint(tools: &[ToolDefinition]) -> String {
+        let bytes = serde_json::to_vec(tools).unwrap_or_default();
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for byte in bytes {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        format!("{hash:016x}")
     }
 
     async fn cached_tool_definitions(&mut self) -> Vec<ToolDefinition> {
@@ -690,13 +728,18 @@ impl Agent {
             }
         }
 
-        let tools = self.build_filtered_tool_definitions().await;
+        let mut tools = self.build_filtered_tool_definitions().await;
+        // Canonical order at lock time: the registry already sorts, but SDK
+        // overlays and deferral appends can reorder. Sorting here makes the
+        // locked prefix independent of builder append order.
+        tools.sort_by(|a, b| a.name.cmp(&b.name));
 
         // Lock the tool list to prevent cache invalidation when more tools
         // arrive asynchronously mid-session.
         logging::info(&format!(
-            "Locking tool list at {} tools for cache stability",
-            tools.len()
+            "Locking tool list at {} tools for cache stability (fingerprint={})",
+            tools.len(),
+            Self::tool_list_fingerprint(&tools)
         ));
         self.locked_tools = Some(tools.clone());
         self.locked_tools_native_deferred = false;
@@ -739,8 +782,9 @@ impl Agent {
             None => {
                 let eager = ToolDefinition::eager(&current);
                 logging::info(&format!(
-                    "Locking eager tool list at {} tools for cache stability (MCP tools deferred)",
-                    eager.len()
+                    "Locking eager tool list at {} tools for cache stability (MCP tools deferred, fingerprint={})",
+                    eager.len(),
+                    Self::tool_list_fingerprint(&eager)
                 ));
                 self.locked_tools = Some(eager.clone());
                 self.locked_tools_native_deferred = true;
@@ -1435,3 +1479,52 @@ mod turn_token_usage_tests;
 #[cfg(test)]
 #[path = "serverless_route_safety_tests.rs"]
 mod serverless_route_safety_tests;
+
+#[cfg(test)]
+mod tool_fingerprint_tests {
+    use super::*;
+
+    fn definition(name: &str, description: &str) -> ToolDefinition {
+        ToolDefinition {
+            name: name.to_string(),
+            description: description.to_string(),
+            input_schema: serde_json::json!({"type": "object", "properties": {}}),
+            defer_loading: false,
+        }
+    }
+
+    #[test]
+    fn fingerprint_is_deterministic_for_identical_lists() {
+        let tools = vec![definition("alpha", "first"), definition("beta", "second")];
+        let again = vec![definition("alpha", "first"), definition("beta", "second")];
+        assert_eq!(
+            Agent::tool_list_fingerprint(&tools),
+            Agent::tool_list_fingerprint(&again)
+        );
+    }
+
+    #[test]
+    fn fingerprint_changes_when_a_description_changes_at_same_count() {
+        // Production failure shape: same tool count, one description
+        // rewritten (e.g. file-backed swarm prompt reloaded on restore).
+        let before = vec![definition("alpha", "first"), definition("beta", "second")];
+        let after = vec![
+            definition("alpha", "first"),
+            definition("beta", "second, expanded"),
+        ];
+        assert_ne!(
+            Agent::tool_list_fingerprint(&before),
+            Agent::tool_list_fingerprint(&after)
+        );
+    }
+
+    #[test]
+    fn fingerprint_changes_when_order_changes() {
+        let forward = vec![definition("alpha", "first"), definition("beta", "second")];
+        let reversed = vec![definition("beta", "second"), definition("alpha", "first")];
+        assert_ne!(
+            Agent::tool_list_fingerprint(&forward),
+            Agent::tool_list_fingerprint(&reversed)
+        );
+    }
+}

@@ -36,7 +36,7 @@ impl Provider for CopilotApiProvider {
         );
         let (fingerprint_input, system_value, tools_value) =
             canonical_diagnostic_parts(&canonical_payload, uses_responses_api);
-        jcode_provider_core::fingerprint::log_provider_canonical_input(
+        let wire_input = jcode_provider_core::fingerprint::log_provider_canonical_input(
             "copilot",
             &model_for_fingerprint,
             if uses_responses_api {
@@ -57,6 +57,9 @@ impl Provider for CopilotApiProvider {
         let provider = self.clone();
 
         tokio::spawn(async move {
+            let _ = tx
+                .send(Ok(jcode_provider_core::wire_observation_event(wire_input)))
+                .await;
             provider
                 .stream_request(
                     &provider.api_base,

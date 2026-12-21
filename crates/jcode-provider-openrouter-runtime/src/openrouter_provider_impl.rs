@@ -19,6 +19,16 @@ fn canonical_input_parts(request: &Value) -> (&[Value], Option<&Value>, Option<&
 
 #[async_trait]
 impl Provider for OpenRouterProvider {
+    fn set_session_id(&self, session_id: &str) {
+        let session_id = session_id.trim();
+        if session_id.is_empty() {
+            return;
+        }
+        if let Ok(mut guard) = self.session_cache_key.write() {
+            *guard = Some(session_id.to_string());
+        }
+    }
+
     fn runtime_display_name(&self) -> String {
         OpenRouterProvider::runtime_display_name(self)
     }
@@ -54,7 +64,7 @@ impl Provider for OpenRouterProvider {
         messages: &[Message],
         tools: &[ToolDefinition],
         system: &str,
-        _resume_session_id: Option<&str>,
+        resume_session_id: Option<&str>,
     ) -> Result<EventStream> {
         let model = self.model.read().await.clone();
         // Direct callers can bypass MultiProvider. Check the exact model this
@@ -121,6 +131,21 @@ impl Provider for OpenRouterProvider {
         let include_reasoning_content = include_reasoning_content && !strict_openai_schema;
         let allow_image_input = self.supports_image_input();
 
+        // Sticky cache routing: one stable key per application session so
+        // compatible gateways can pin us to the backend holding the prefix
+        // cache. Body `prompt_cache_key` is sent only where the receiving
+        // protocol is known to accept it (see request_headers); the
+        // `x-session-id` header carries the same key on every request.
+        let env_cache_key = prompt_cache_key_env_override();
+        let (cache_routing_key, cache_key_source) =
+            self.cache_routing_key_with_source(resume_session_id);
+        let send_prompt_cache_key = should_send_prompt_cache_key(
+            &model,
+            responses_api,
+            strict_openai_schema,
+            env_cache_key.as_deref(),
+        );
+
         let mut effective_messages: Vec<Message> = messages.to_vec();
         let cache_supported = self.model_supports_cache(&model).await;
         let cache_control_added = if cache_supported {
@@ -129,13 +154,24 @@ impl Provider for OpenRouterProvider {
             false
         };
 
-        let api_messages = jcode_provider_openrouter::request::build_chat_messages(
-            &effective_messages,
-            system,
-            allow_reasoning,
-            include_reasoning_content,
-            allow_image_input,
-        );
+        let (api_messages, chat_diagnostics) =
+            jcode_provider_openrouter::request::build_chat_messages_with_diagnostics(
+                &effective_messages,
+                system,
+                allow_reasoning,
+                include_reasoning_content,
+                allow_image_input,
+            );
+        let (dropped_orphans, recovered_orphans) = if responses_api {
+            // The Responses builder emits tool outputs in place and never
+            // drops them; chat-build diagnostics do not describe this wire.
+            (0, 0)
+        } else {
+            (
+                chat_diagnostics.dropped_orphaned_tool_outputs,
+                chat_diagnostics.recovered_orphaned_tool_outputs,
+            )
+        };
 
         // Build tools in OpenAI format
         let api_tools: Vec<Value> = tools
@@ -167,6 +203,15 @@ impl Provider for OpenRouterProvider {
             request["stream_options"] = serde_json::json!({
                 "include_usage": true,
             });
+        }
+
+        if send_prompt_cache_key {
+            request["prompt_cache_key"] = serde_json::json!(cache_routing_key);
+        }
+        if self.supports_provider_features {
+            // OpenRouter's sticky-routing field: pins this session to the
+            // upstream provider that holds the cached prefix.
+            request["session_id"] = serde_json::json!(cache_routing_key);
         }
 
         if let Some(max_tokens) = self.max_tokens {
@@ -266,6 +311,9 @@ impl Provider for OpenRouterProvider {
                 self.max_tokens,
                 jcode_provider_openrouter::request::sanitize_tool_parameters_schema,
             );
+            if send_prompt_cache_key {
+                request["prompt_cache_key"] = serde_json::json!(cache_routing_key);
+            }
             if let Some(extra) = self.extra_body.as_ref()
                 && let Some(request_obj) = request.as_object_mut()
             {
@@ -275,14 +323,33 @@ impl Provider for OpenRouterProvider {
             }
         }
 
-        let (message_items, system_value, tools_value, tool_count) =
-            canonical_input_parts(&request);
-        jcode_provider_core::fingerprint::log_provider_canonical_input(
+        // Isolate the canonical-prefix baseline per cache route. The
+        // tracker keys on (logging session, provider, model, format);
+        // auxiliary calls (memory model) sharing a session and model with
+        // the main conversation used to overwrite each other's baseline
+        // and manufacture `prefix_matches=false` events. The route tag
+        // (stable per session/routing key, different per fork) becomes
+        // part of the tracker key via the provider label.
+        let route_hash =
+            jcode_provider_core::fingerprint::stable_hash_str(&cache_routing_key);
+        let route_tag = format!("{route_hash:016x}")[..8].to_string();
+        let prompt_cache_key_hash = request
+            .get("prompt_cache_key")
+            .and_then(Value::as_str)
+            .map(jcode_provider_core::fingerprint::stable_hash_str);
+        let provider_label = format!(
+            "{}#{}",
             if self.supports_provider_features {
                 "openrouter"
             } else {
                 "openai-compatible"
             },
+            route_tag
+        );
+        let (message_items, system_value, tools_value, tool_count) =
+            canonical_input_parts(&request);
+        let wire_input = jcode_provider_core::fingerprint::log_provider_canonical_input(
+            &provider_label,
             &model,
             if responses_api {
                 "responses"
@@ -302,6 +369,24 @@ impl Provider for OpenRouterProvider {
                     "provider_features",
                     self.supports_provider_features.to_string(),
                 ),
+                (
+                    "prompt_cache_key_present",
+                    prompt_cache_key_hash.is_some().to_string(),
+                ),
+                (
+                    "prompt_cache_key_hash",
+                    format!("{:?}", prompt_cache_key_hash),
+                ),
+                ("cache_key_source", cache_key_source.to_string()),
+                ("route_tag", route_tag.clone()),
+                (
+                    "dropped_orphaned_tool_outputs",
+                    dropped_orphans.to_string(),
+                ),
+                (
+                    "recovered_orphaned_tool_outputs",
+                    recovered_orphans.to_string(),
+                ),
             ],
         );
 
@@ -313,12 +398,19 @@ impl Provider for OpenRouterProvider {
         let api_base = self.api_base.clone();
         let auth = (self.auth)()?;
         let send_openrouter_headers = self.send_openrouter_headers;
-        let conversation_id = self.conversation_id.clone();
+        let conversation_id = cache_routing_key.clone();
         let request_for_retries = request;
         let model_for_stream = model.clone();
         let provider_pin = Arc::clone(&self.provider_pin);
 
         tokio::spawn(async move {
+            if tx
+                .send(Ok(jcode_provider_core::wire_observation_event(wire_input)))
+                .await
+                .is_err()
+            {
+                return;
+            }
             if tx
                 .send(Ok(StreamEvent::ConnectionType {
                     connection: "https/sse".to_string(),
@@ -871,6 +963,7 @@ impl Provider for OpenRouterProvider {
             // A fork is a new conversation (new session or subagent), so it
             // gets its own stable id.
             conversation_id: new_conversation_id(),
+            session_cache_key: Arc::new(std::sync::RwLock::new(None)),
             models_cache: Arc::clone(&self.models_cache),
             model_catalog_refresh: Arc::clone(&self.model_catalog_refresh),
             provider_routing: Arc::new(RwLock::new(
@@ -916,6 +1009,8 @@ impl OpenRouterProvider {
             "store": false,
             "include": ["reasoning.encrypted_content"],
         });
+        let azure_routing_key = self.cache_routing_key(None);
+        request["prompt_cache_key"] = serde_json::json!(azure_routing_key);
         if !api_tools.is_empty() {
             request["tool_choice"] = serde_json::json!("auto");
         }
@@ -935,8 +1030,12 @@ impl OpenRouterProvider {
             }
         }
 
-        jcode_provider_core::fingerprint::log_provider_canonical_input(
-            "azure-openai",
+        let azure_route_hash =
+            jcode_provider_core::fingerprint::stable_hash_str(&azure_routing_key);
+        let azure_route_tag = format!("{azure_route_hash:016x}")[..8].to_string();
+        let azure_provider_label = format!("azure-openai#{azure_route_tag}");
+        let wire_input = jcode_provider_core::fingerprint::log_provider_canonical_input(
+            &azure_provider_label,
             &model,
             "openai_responses_full",
             &request,
@@ -944,7 +1043,14 @@ impl OpenRouterProvider {
             request.get("instructions"),
             request.get("tools"),
             Some(api_tools.len()),
-            &[],
+            &[
+                ("prompt_cache_key_present", "true".to_string()),
+                (
+                    "prompt_cache_key_hash",
+                    format!("{:?}", Some(azure_route_hash)),
+                ),
+                ("route_tag", azure_route_tag),
+            ],
         );
         let auth = (self.auth)()?;
         let (tx, rx) = mpsc::channel::<Result<StreamEvent>>(100);
@@ -953,6 +1059,13 @@ impl OpenRouterProvider {
         let conversation_id = self.conversation_id.clone();
         let provider_pin = Arc::clone(&self.provider_pin);
         tokio::spawn(async move {
+            if tx
+                .send(Ok(jcode_provider_core::wire_observation_event(wire_input)))
+                .await
+                .is_err()
+            {
+                return;
+            }
             if tx
                 .send(Ok(StreamEvent::ConnectionType {
                     connection: "https/sse".to_string(),

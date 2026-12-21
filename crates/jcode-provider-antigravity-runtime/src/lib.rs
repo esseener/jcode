@@ -238,6 +238,16 @@ impl Provider for AntigravityProvider {
                 .as_ref()
                 .is_some_and(|(session, cwd, _)| session != &binding.0 || cwd != &binding.1)
             {
+                // A binding switch drops the live ACP process. When the old
+                // agent cannot be restored via session/load the previous
+                // binding is pinned in context_lost below; either way make
+                // the switch visible instead of silently restarting cold.
+                let _ = tx
+                    .send(Ok(StreamEvent::StatusDetail {
+                        detail: "Antigravity ACP session switched (session or working directory changed); previous live session dropped"
+                            .into(),
+                    }))
+                    .await;
                 if let Some((session, cwd, _)) =
                     slot.as_ref().filter(|(_, _, agent)| !agent.can_restore)
                 {

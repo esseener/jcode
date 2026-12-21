@@ -171,3 +171,44 @@ fn many_small_screenshots_are_batched_without_splitting_parallel_results() {
     );
     assert_eq!(image_sizes(&history).len(), 22);
 }
+
+#[test]
+fn image_window_eviction_records_cache_invalidation_only_when_omitted_count_grows() {
+    let _lock = crate::storage::lock_test_env();
+    crate::cache_invalidation::clear_for_tests();
+    let mut manager = CompactionManager::new();
+    let large = Message::user_with_images(
+        "shot",
+        vec![("image/png".into(), "A".repeat(PAYLOAD_IMAGE_CHAR_BUDGET))],
+    );
+    let mut history = vec![large];
+
+    let before_first = std::time::Instant::now();
+    let _ = manager.messages_for_api_with(&history);
+    assert!(
+        crate::cache_invalidation::most_recent_since(before_first).is_none(),
+        "single image within budget should not record image_window_compaction"
+    );
+
+    // Adding a second image exceeds the payload budget and evicts the oldest image.
+    let before_eviction = std::time::Instant::now();
+    history.push(Message::user_with_images(
+        "shot2",
+        vec![("image/png".into(), "B".repeat(4096))],
+    ));
+    let _ = manager.messages_for_api_with(&history);
+    let cause = crate::cache_invalidation::most_recent_since(before_eviction)
+        .expect("new image window eviction must record documented cache invalidation");
+    assert_eq!(cause.source, "image_window_compaction");
+
+    // Subsequent text-only turns keep the same omitted count and must not emit new invalidations.
+    let before_steady = std::time::Instant::now();
+    history.push(Message::assistant_text("ok"));
+    history.push(Message::user("follow up"));
+    let _ = manager.messages_for_api_with(&history);
+    assert!(
+        crate::cache_invalidation::most_recent_since(before_steady).is_none(),
+        "steady omitted count must not record repeated invalidations"
+    );
+    crate::cache_invalidation::clear_for_tests();
+}

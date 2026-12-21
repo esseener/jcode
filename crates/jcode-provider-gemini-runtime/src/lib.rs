@@ -637,7 +637,7 @@ impl GeminiProvider {
         system: &str,
         resume_session_id: Option<&str>,
         thinking_mode: GeminiThinkingRequestMode,
-    ) -> Option<Result<(reqwest::Response, GeminiSseEnvelope)>> {
+    ) -> Option<Result<(reqwest::Response, GeminiSseEnvelope, jcode_message_types::cache::WireInput)>> {
         let dialect = &jcode_schema_dialect::registry::GEMINI;
         match jcode_schema_dialect::recover_from_error(error, dialect) {
             jcode_schema_dialect::RecoveryAction::NotSchemaRelated => None,
@@ -676,7 +676,7 @@ impl GeminiProvider {
         system: &str,
         resume_session_id: Option<&str>,
         thinking_mode: GeminiThinkingRequestMode,
-    ) -> Result<(reqwest::Response, GeminiSseEnvelope)> {
+    ) -> Result<(reqwest::Response, GeminiSseEnvelope, jcode_message_types::cache::WireInput)> {
         let generation_config =
             build_generation_config_for_thoughts_with_mode(model, thinking_mode);
         let request = CodeAssistGenerateRequest {
@@ -707,7 +707,7 @@ impl GeminiProvider {
             },
         };
 
-        log_canonical_input(model, &request);
+        let wire_input = log_canonical_input(model, &request);
 
         match Self::auth_mode() {
             GeminiAuthMode::ApiKey(api_key) => {
@@ -725,14 +725,14 @@ impl GeminiProvider {
                     .post_sse_api_key(&url, &api_key, &inner, "streamGenerateContent")
                     .await
                     .context("Gemini streamGenerateContent failed")?;
-                Ok((response, GeminiSseEnvelope::DeveloperApi))
+                Ok((response, GeminiSseEnvelope::DeveloperApi, wire_input))
             }
             GeminiAuthMode::Oauth => {
                 let response = self
                     .post_sse("streamGenerateContent", &request)
                     .await
                     .context("Gemini streamGenerateContent failed")?;
-                Ok((response, GeminiSseEnvelope::CodeAssist))
+                Ok((response, GeminiSseEnvelope::CodeAssist, wire_input))
             }
         }
     }
@@ -819,7 +819,10 @@ fn canonical_payload(request: &CodeAssistGenerateRequest) -> Value {
 }
 
 // Keep diagnostic JSON trees in this synchronous frame, never across HTTP awaits.
-fn log_canonical_input(model: &str, request: &CodeAssistGenerateRequest) {
+fn log_canonical_input(
+    model: &str,
+    request: &CodeAssistGenerateRequest,
+) -> jcode_message_types::cache::WireInput {
     let payload = canonical_payload(request);
     let items = payload["contents"]
         .as_array()
@@ -843,7 +846,7 @@ fn log_canonical_input(model: &str, request: &CodeAssistGenerateRequest) {
             ),
             ("project_present", (!request.project.is_empty()).to_string()),
         ],
-    );
+    )
 }
 
 #[cfg(test)]

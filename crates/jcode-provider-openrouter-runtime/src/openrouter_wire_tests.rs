@@ -51,7 +51,7 @@ fn opencode_session_ids_are_uuids_and_unique() {
 /// request to another host does not. The DNS override points the hostname at
 /// a local listener, so the full stream path (including retries) is exercised.
 fn spawn_header_capturing_server() -> (std::net::SocketAddr, std::sync::mpsc::Receiver<String>) {
-    use std::io::{Read, Write};
+    use std::io::Write;
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
     let addr = listener.local_addr().expect("addr");
     let (tx, rx) = std::sync::mpsc::channel::<String>();
@@ -61,11 +61,10 @@ fn spawn_header_capturing_server() -> (std::net::SocketAddr, std::sync::mpsc::Re
             stream
                 .set_read_timeout(Some(Duration::from_secs(5)))
                 .expect("read timeout");
-            let mut buf = vec![0u8; 65536];
-            let n = stream.read(&mut buf).unwrap_or(0);
+            let request = super::read_full_http_request(&mut stream);
             // Chat preflight may fetch model/pricing metadata. Return the actual
             // Grok catalog shape rather than treating GET /models as an SSE chat.
-            if String::from_utf8_lossy(&buf[..n]).starts_with("GET /v1/models ") {
+            if request.starts_with("GET /v1/models ") {
                 let body = r#"{"data":[{"model":"grok-4.6","context_window":500000}]}"#;
                 let response = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
@@ -74,7 +73,7 @@ fn spawn_header_capturing_server() -> (std::net::SocketAddr, std::sync::mpsc::Re
                 let _ = stream.write_all(response.as_bytes());
                 continue;
             }
-            let _ = tx.send(String::from_utf8_lossy(&buf[..n]).to_string());
+            let _ = tx.send(request);
             let body = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
             let response = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -96,6 +95,7 @@ fn captured_request_for_host(host: &str, conversation_id: &str) -> String {
     rt.block_on(async {
         let (addr, rx) = spawn_header_capturing_server();
         let client = reqwest::Client::builder()
+            .no_proxy()
             .resolve(host, addr)
             .build()
             .expect("client");

@@ -199,3 +199,42 @@ fn benchmark_request_diagnostics() {
         }
     }
 }
+#[test]
+fn incremental_delta_request_zeroes_hashes_but_keeps_shape() {
+    // Native ACP loop shape: one task message, no system, no tools. The
+    // hashes must be neutralised so delta-vs-delta diffs cannot fabricate
+    // a prefix change, while counts/chars preserve the recognisable shape.
+    let event = kv_cache_request_event(&[Message::user("task")], &[], "", &[]);
+    let ServerEvent::KvCacheRequest {
+        system_static_hash,
+        tools_hash,
+        messages_hash,
+        message_hashes,
+        message_count,
+        system_static_chars,
+        tools_json_chars,
+        ..
+    } = event
+    else {
+        unreachable!()
+    };
+    assert_eq!(system_static_hash, 0);
+    assert_eq!(tools_hash, 0);
+    assert_eq!(messages_hash, 0);
+    assert!(message_hashes.is_empty());
+    assert_eq!(message_count, 1);
+    assert_eq!(system_static_chars, 0);
+    assert_eq!(tools_json_chars, 2);
+    // A full-transcript request (system prompt present) is untouched.
+    let full = kv_cache_request_event(&[Message::user("task")], &[], "system", &[]);
+    let ServerEvent::KvCacheRequest {
+        system_static_hash,
+        message_hashes,
+        ..
+    } = full
+    else {
+        unreachable!()
+    };
+    assert_ne!(system_static_hash, 0);
+    assert_eq!(message_hashes.len(), 1);
+}

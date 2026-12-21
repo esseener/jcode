@@ -311,3 +311,41 @@ fn kv_cache_first_fill_without_baseline_is_not_a_miss() {
         assert_eq!(count, 0);
     }
 }
+#[test]
+fn kv_cache_incremental_delta_signature_carries_no_prefix_evidence() {
+    // Native ACP loop shape from production logs: each request signature is
+    // a one-message delta (system_chars=0, tools_json_chars=2,
+    // message_count=1) and consecutive deltas always differ. That must not
+    // be reported as a harness prefix change.
+    let (app, mut request) = cache_diagnostic_fixture();
+    let previous = App::kv_cache_request_signature(&[Message::user("first task")], &[], "", "");
+    let current = App::kv_cache_request_signature(&[Message::user("second task")], &[], "", "");
+    assert!(App::kv_cache_signature_is_incremental_delta(&current));
+    request.provider = "antigravity".into();
+    request.signature = Some(current);
+    request.baseline.as_mut().unwrap().provider = "antigravity".into();
+    request.baseline.as_mut().unwrap().signature = Some(previous);
+    request.baseline_messages_prefix_matches = Some(false);
+    assert!(App::kv_cache_request_is_incremental_delta(&request));
+    assert!(!App::kv_cache_checked_prefix_unchanged(&request));
+    request.cache_ttl_secs = None;
+    request.baseline.as_mut().unwrap().cache_ttl_secs = None;
+    assert_eq!(
+        app.classify_kv_cache_miss_reason(
+            &request,
+            request.baseline.as_ref().unwrap(),
+            20_000,
+            40,
+        ),
+        KvCacheMissReason::LowRead,
+        "delta signatures must not become a harness prefix/system/tools change"
+    );
+    let fields = app.kv_cache_diagnostic_fields(&request, 52_000);
+    assert!(
+        fields.contains("loss_evidence=incremental_session_state"),
+        "{fields}"
+    );
+    // A full-transcript signature with a system prompt is not a delta.
+    let full = App::kv_cache_request_signature(&[Message::user("task")], &[], "system", "");
+    assert!(!App::kv_cache_signature_is_incremental_delta(&full));
+}

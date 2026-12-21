@@ -350,6 +350,9 @@ async fn stream_response(
             .header("X-Title", "jcode");
     }
     req = apply_opencode_session_header(req, &api_base, conversation_id);
+    if !matches!(auth, ProviderAuth::GrokCli { .. }) {
+        req = apply_openai_compatible_session_header(req, conversation_id);
+    }
     req = apply_grok_cli_turn_headers(req, &auth, &model, conversation_id);
 
     // Clone only headers and transport, before serializing the (possibly very

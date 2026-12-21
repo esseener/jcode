@@ -44,10 +44,37 @@ fn mistral_max_effort_is_sent_as_official_xhigh_value() {
     let (request_tx, request_rx) = mpsc::channel();
     std::thread::spawn(move || {
         let (mut stream, _) = listener.accept().unwrap();
-        let mut bytes = vec![0; 32 * 1024];
-        let read = stream.read(&mut bytes).unwrap();
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+            .unwrap();
+        let mut bytes = Vec::with_capacity(32 * 1024);
+        let mut chunk = [0u8; 4096];
+        let mut expected_total: Option<usize> = None;
+        loop {
+            match stream.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    bytes.extend_from_slice(&chunk[..n]);
+                    if expected_total.is_none()
+                        && let Some(end) = bytes.windows(4).position(|part| part == b"\r\n\r\n")
+                    {
+                        let headers = String::from_utf8_lossy(&bytes[..end]).to_ascii_lowercase();
+                        let content_length = headers
+                            .lines()
+                            .find_map(|line| line.strip_prefix("content-length:"))
+                            .and_then(|value| value.trim().parse::<usize>().ok())
+                            .unwrap_or(0);
+                        expected_total = Some(end + 4 + content_length);
+                    }
+                    if expected_total.is_some_and(|total| bytes.len() >= total) {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
         request_tx
-            .send(String::from_utf8_lossy(&bytes[..read]).into_owned())
+            .send(String::from_utf8_lossy(&bytes).into_owned())
             .unwrap();
         let body = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n";
         write!(

@@ -80,15 +80,27 @@ impl App {
         let message_full_hash_changed = current_signature
             .zip(baseline_signature)
             .map(|(current, baseline)| current.messages_hash != baseline.messages_hash);
-        let message_prefix_changed = request
-            .baseline_messages_prefix_matches
-            .map(|matches| !matches);
+        // Incremental (native-loop delta) signatures carry no prefix
+        // evidence: two one-message deltas always differ, which used to be
+        // logged as a fabricated prefix change every turn.
+        let incremental_delta_only = Self::kv_cache_request_is_incremental_delta(request);
+        let message_prefix_changed = if incremental_delta_only {
+            None
+        } else {
+            request
+                .baseline_messages_prefix_matches
+                .map(|matches| !matches)
+        };
         let common_prefix_messages = current_signature
             .zip(baseline_signature)
             .map(|(current, baseline)| Self::kv_cache_common_prefix_messages(current, baseline));
-        let first_changed_message_index = common_prefix_messages
-            .zip(baseline_signature.map(|signature| signature.message_count))
-            .and_then(|(common, baseline_count)| (common < baseline_count).then_some(common));
+        let first_changed_message_index = if incremental_delta_only {
+            None
+        } else {
+            common_prefix_messages
+                .zip(baseline_signature.map(|signature| signature.message_count))
+                .and_then(|(common, baseline_count)| (common < baseline_count).then_some(common))
+        };
         let dynamic_hash_changed = current_signature
             .zip(baseline_signature)
             .map(|(current, baseline)| current.ephemeral_hash != baseline.ephemeral_hash);
@@ -134,7 +146,7 @@ impl App {
              system_chars={:?} baseline_system_chars={:?} tools_json_chars={:?} baseline_tools_json_chars={:?} \
              messages_json_chars={:?} baseline_messages_json_chars={:?} ephemeral_chars={:?} baseline_ephemeral_chars={:?} \
              ephemeral_message_count={:?} baseline_ephemeral_message_count={:?} message_hashes_present={} baseline_message_hashes_present={} \
-             connection={:?} status_detail={:?} {}",
+             connection={:?} status_detail={:?} incremental_delta_only={} {}",
             request.turn_number,
             request.call_index,
             request.provider,
@@ -190,6 +202,7 @@ impl App {
             baseline_hashes_present,
             self.connection_type.as_deref(),
             self.status_detail.as_deref(),
+            incremental_delta_only,
             self.kv_cache_diagnostic_fields(request, prompt_tokens),
         ));
     }

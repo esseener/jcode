@@ -835,3 +835,57 @@ fn flagged_observe_does_not_lower_prev_read_baseline() {
     lowered.observe("deepseek", 100_000, 10_000, false);
     assert!(!lowered.is_miss("deepseek", 99_500, 96_000));
 }
+#[test]
+fn stable_2049_tail_gap_rebaselines_after_repeated_regression_flags() {
+    // Production replay (agy-cli/gemini-4-neon): several healthy rounds, then
+    // the exact pair expected=30380 read=28331 (gap 2049) repeats verbatim.
+    // The regression branch fires against the stale prev_read forever
+    // because flagged rounds never lowered it; after three stable flagged
+    // rounds the new boundary must be accepted instead of alarming forever.
+    let mut model = TailGapModel::default();
+    for (expected, read) in [(29_000, 29_000), (30_380, 30_380), (30_380, 30_380)] {
+        assert!(!model.is_miss("agy-cli", expected, read), "{expected}/{read}");
+        model.observe("agy-cli", expected, read, false);
+    }
+    let mut flagged = 0;
+    for _ in 0..5 {
+        let miss = model.is_miss("agy-cli", 30_380, 28_331);
+        if miss {
+            flagged += 1;
+        }
+        model.observe("agy-cli", 30_380, 28_331, miss);
+    }
+    assert_eq!(flagged, 3, "first stable-gap rounds alarm, then re-baseline");
+    assert!(provider_caches_implicitly("agy-cli"));
+    assert!(provider_caches_implicitly("openai-compatible:agy-cli"));
+    assert_eq!(
+        min_missed_tokens_for_provider("agy-cli"),
+        GEMINI_MIN_MISSED_TOKENS
+    );
+}
+
+#[test]
+fn stable_zero_read_never_rebaselines() {
+    // A collapsed cache must keep alarming: read==0 is excluded from the
+    // stable-regression re-baseline no matter how often it repeats.
+    let mut model = TailGapModel::default();
+    model.observe("deepseek", 99_000, 99_000, false);
+    for _ in 0..5 {
+        assert!(model.is_miss("deepseek", 100_000, 0));
+        model.observe("deepseek", 100_000, 0, true);
+    }
+    assert!(model.is_miss("deepseek", 100_000, 0));
+}
+
+#[test]
+fn stable_beyond_tolerance_drop_never_rebaselines() {
+    // A large real drop repeated verbatim is a stalled/lost cache, not a new
+    // tail boundary: gap >> tolerance must keep flagging.
+    let mut model = TailGapModel::default();
+    model.observe("deepseek", 99_000, 99_000, false);
+    for _ in 0..5 {
+        assert!(model.is_miss("deepseek", 100_000, 10_000));
+        model.observe("deepseek", 100_000, 10_000, true);
+    }
+    assert!(model.is_miss("deepseek", 100_000, 10_000));
+}
