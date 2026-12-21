@@ -43,7 +43,7 @@ use super::provider_control::{
     handle_notify_auth_changed, handle_refresh_models, handle_set_compaction_mode,
     handle_set_context_cap, handle_set_model, handle_set_premium_mode, handle_set_reasoning_effort,
     handle_set_route, handle_set_service_tier, handle_set_transport,
-    handle_switch_anthropic_account, handle_switch_openai_account,
+    handle_switch_anthropic_account, handle_switch_openai_account, refresh_model_list_result,
     try_available_models_catalog_offloaded,
 };
 use super::{
@@ -2344,11 +2344,10 @@ pub(super) async fn handle_client(
                     }
                     if parsed == jcode_harness_api::RuntimeCommand::RefreshModelList {
                         if !args.is_empty() { anyhow::bail!("This command accepts no arguments"); }
-                        provider.refresh_model_catalog().await?;
-                        crate::bus::Bus::global().publish_models_updated();
-                        let guard = agent.try_lock().map_err(|_| anyhow::anyhow!("Catalog refreshed, but session is busy. Open the model picker after the turn."))?;
-                        let data = serde_json::json!({"refreshed": true, "models": guard.available_models_for_switching(), "routes": guard.model_routes()});
-                        return Ok((data, "Provider model catalog refreshed.".into()));
+                        // A busy session must not discard the refreshed
+                        // catalog: publish and return the shared provider's
+                        // latest snapshot instead of erroring out.
+                        return Ok(refresh_model_list_result(&provider, &agent).await);
                     }
                     if parsed == jcode_harness_api::RuntimeCommand::Swarm {
                         if let Some(enabled) = super::runtime_commands::boolean_action(&args, swarm_enabled, false)? {

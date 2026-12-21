@@ -777,7 +777,11 @@ fn append_openai_compatible_profile_routes(
 /// Picker routes for one user-defined named provider profile from config.
 ///
 /// Text-capable static models plus the profile's `default_model` are offered;
-/// models declared image-only via `input = ["image"]` are excluded.
+/// models declared image-only via `input = ["image"]` are excluded. Models
+/// discovered from the endpoint's `/models` catalog (persisted to the
+/// profile's disk-cache namespace by a catalog refresh) are merged in and
+/// deduplicated against the static list, so a failed or not-yet-run fetch
+/// still leaves every statically configured model offered.
 fn named_provider_profile_routes(
     profile_name: &str,
     profile_config: &crate::config::NamedProviderConfig,
@@ -792,14 +796,36 @@ fn named_provider_profile_routes(
         .map(|model| model.id.trim().to_string())
         .filter(|id| !id.is_empty())
         .collect();
-    if models.is_empty()
-        && let Some(default_model) = profile_config
-            .default_model
-            .as_deref()
-            .map(str::trim)
-            .filter(|model| !model.is_empty())
+    if let Some(default_model) = profile_config
+        .default_model
+        .as_deref()
+        .map(str::trim)
+        .filter(|model| !model.is_empty())
     {
         models.push(default_model.to_string());
+    }
+    // Merge live-discovered models for this profile's cache namespace. The
+    // cached entry is only used when its recorded endpoint still matches the
+    // configured `base_url`, so an edited endpoint never inherits the
+    // previous endpoint's catalog.
+    let resolved = crate::provider_catalog::ResolvedOpenAiCompatibleProfile {
+        id: profile_name.to_string(),
+        display_name: profile_name.to_string(),
+        api_base: profile_config.base_url.clone(),
+        api_key_env: String::new(),
+        env_file: String::new(),
+        setup_url: String::new(),
+        default_model: profile_config.default_model.clone(),
+        requires_api_key: profile_config.requires_api_key.unwrap_or(false),
+    };
+    if let Some((live_models, _cache_is_stale)) =
+        super::cached_live_models_for_openai_compatible_profile(&resolved)
+    {
+        for model in live_models {
+            if !model.trim().is_empty() && !models.iter().any(|existing| existing == &model) {
+                models.push(model);
+            }
+        }
     }
 
     let api_method = format!("openai-compatible:{}", profile_name);

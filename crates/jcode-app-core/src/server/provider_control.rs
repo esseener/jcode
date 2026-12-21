@@ -76,6 +76,79 @@ pub(super) async fn available_models_updated_event(agent: &Arc<Mutex<Agent>>) ->
         .clone()
 }
 
+/// Like [`available_models_updated_event`], but never waits for a busy
+/// session: when the agent lock is held by a running turn, the event is
+/// built directly from the shared provider catalog instead. The picker can
+/// therefore update mid-turn; the agent-lock path remains preferred when
+/// the session is idle so its cached snapshot stays authoritative.
+pub(super) async fn available_models_updated_event_or_provider(
+    agent: &Arc<Mutex<Agent>>,
+    provider: &Arc<dyn Provider>,
+) -> ServerEvent {
+    match agent.try_lock() {
+        Ok(agent_guard) => super::available_models_cache::for_agent(&agent_guard)
+            .event
+            .clone(),
+        Err(_) => {
+            available_models_snapshot_into_event(available_models_snapshot_from_provider(provider))
+        }
+    }
+}
+
+/// Shared implementation of `RuntimeCommand::RefreshModelList`.
+///
+/// Always publishes `ModelsUpdated` (even when the active provider's
+/// catalog failed after partial success) and always returns the freshest
+/// catalog snapshot available: through the agent guard when the session is
+/// idle, or directly from the shared provider when a turn holds the lock.
+/// A busy session therefore no longer discards a completed refresh.
+pub(super) async fn refresh_model_list_result(
+    provider: &Arc<dyn Provider>,
+    agent: &Arc<Mutex<Agent>>,
+) -> (serde_json::Value, String) {
+    let refresh_error = match provider.refresh_model_catalog().await {
+        Ok(_) => None,
+        Err(err) => Some(err.to_string()),
+    };
+    crate::bus::Bus::global().publish_models_updated();
+
+    let (models, routes, busy) = match agent.try_lock() {
+        Ok(guard) => (
+            guard.available_models_for_switching(),
+            guard.model_routes(),
+            false,
+        ),
+        Err(_) => {
+            let mut routes = provider.model_routes();
+            crate::model_usage::enrich_routes(&mut routes);
+            (provider.available_models_for_switching(), routes, true)
+        }
+    };
+
+    let mut data = serde_json::json!({
+        "refreshed": true,
+        "busy": busy,
+        "models": models,
+        "routes": routes,
+    });
+    if let Some(error) = &refresh_error {
+        data["error"] = serde_json::Value::String(error.clone());
+    }
+    let message = match (&refresh_error, busy) {
+        (Some(error), true) => format!(
+            "Provider model catalog refresh reported an error ({error}); latest catalog returned from the shared provider while the session is busy."
+        ),
+        (Some(error), false) => format!(
+            "Provider model catalog refresh reported an error ({error}); latest partial catalog returned."
+        ),
+        (None, true) => {
+            "Provider model catalog refreshed. Session is busy; latest catalog returned from the shared provider.".to_string()
+        }
+        (None, false) => "Provider model catalog refreshed.".to_string(),
+    };
+    (data, message)
+}
+
 pub(super) async fn try_available_models_catalog_offloaded(
     agent: &Arc<Mutex<Agent>>,
 ) -> Option<Arc<super::available_models_cache::Catalog>> {
@@ -492,7 +565,7 @@ pub(super) async fn handle_refresh_models(
         // Unified refresh can return an error after publishing fresh catalogs
         // for other providers. Send the current snapshot on both paths.
         crate::bus::Bus::global().publish_models_updated();
-        let event = available_models_updated_event(&agent_clone).await;
+        let event = available_models_updated_event_or_provider(&agent_clone, &provider_clone).await;
         let _ = client_event_tx_clone.send(event);
         match result {
             Ok(_) => {

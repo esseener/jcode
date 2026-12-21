@@ -23,6 +23,14 @@ impl<'a> ProviderRegistry<'a> {
             .clone()
     }
 
+    pub(super) fn replace_real_openrouter(&self, runtime: Option<Arc<dyn Provider>>) {
+        *self
+            .provider
+            .openrouter
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = runtime;
+    }
+
     pub(super) fn compatible_profile(&self, profile_id: &str) -> Option<Arc<dyn Provider>> {
         self.provider
             .openai_compatible_profiles
@@ -42,6 +50,14 @@ impl<'a> ProviderRegistry<'a> {
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .insert(profile_id.into(), runtime);
+    }
+
+    pub(super) fn remove_compatible_profile(&self, profile_id: &str) -> Option<Arc<dyn Provider>> {
+        self.provider
+            .openai_compatible_profiles
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(profile_id)
     }
 
     pub(super) fn active_compatible_profile_id(&self) -> Option<String> {
