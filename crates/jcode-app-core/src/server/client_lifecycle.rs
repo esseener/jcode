@@ -615,9 +615,12 @@ pub(super) async fn handle_client(
                     None => std::future::pending::<()>().await,
                 }
             }, if client_subscribed => {
-                let Some(catalog) = try_available_models_catalog_offloaded(&agent).await else {
-                    model_catalog_retry.busy();
-                    continue;
+                let catalog = match try_available_models_catalog_offloaded(&agent).await {
+                    Some(catalog) => catalog,
+                    // A busy turn holds the agent lock for its whole duration.
+                    // Do not defer live model picker updates until it ends:
+                    // build the catalog straight from the live provider.
+                    None => super::available_models_cache::from_provider(provider.as_ref()),
                 };
                 model_catalog_retry.complete();
                 if !last_available_models_snapshot.as_ref().is_some_and(|previous| {

@@ -815,10 +815,11 @@ impl Agent {
             .map(|names| names.iter().cloned().collect());
         let allowed = enabled.as_ref().or(self.allowed_tools.as_ref());
         let mut tools = self.registry.definitions(allowed).await;
-        if (self.hosted_jarvis.is_some()
+        let jarvis_root = self.hosted_jarvis.is_some()
             || sdk
                 .as_ref()
-                .is_some_and(|config| self.is_jarvis_root(config)))
+                .is_some_and(|config| self.is_jarvis_root(config));
+        if jarvis_root
             && let Some(swarm) = tools.iter_mut().find(|tool| tool.name == "swarm")
         {
             // Replace only the stock policy. Preserve a user's swarm-prompt.md
@@ -827,6 +828,22 @@ impl Agent {
                 crate::prompt::DEFAULT_SWARM_PROMPT.trim(),
                 "Follow Jarvis root coordination. Delegate substantive execution, including single-lane work. Worker-owned todo lanes launch automatically, so do not spawn another worker for the same lane.",
             );
+        }
+        // oiio: the orchestrator prompt and workflow roles live in the swarm
+        // tool description, but they only apply while this session is actually
+        // in Swarm mode. In a normal single-agent chat the model must not be
+        // told to decompose and delegate every task merely because the tool is
+        // registered.
+        let swarm_mode = self.session.reasoning_effort.as_deref() == Some("swarm")
+            || self.provider.reasoning_effort().as_deref() == Some("swarm");
+        if !jarvis_root
+            && !swarm_mode
+            && let Some(swarm) = tools.iter_mut().find(|tool| tool.name == "swarm")
+            && (swarm.description.contains("You are oiio's")
+                || swarm.description.contains("## Workflow roles"))
+        {
+            swarm.description =
+                "Coordinate agents: spawn todo-lane workers and exchange messages.".to_string();
         }
         if enabled.is_none() && !self.disabled_tools.is_empty() {
             tools.retain(|tool| {

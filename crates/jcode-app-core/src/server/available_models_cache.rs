@@ -161,6 +161,13 @@ fn provider_catalog_snapshot(provider: &dyn Provider) -> ModelCatalogSnapshot {
     snapshot
 }
 
+/// Build a catalog directly from the live provider without touching the agent
+/// lock. The catalog push path uses this while a session is mid-turn so newly
+/// added config models still reach open pickers in real time.
+pub(super) fn from_provider(provider: &dyn Provider) -> Arc<Catalog> {
+    Arc::new(Catalog::new(provider_catalog_snapshot(provider)))
+}
+
 fn for_provider(provider: &dyn Provider) -> Arc<Catalog> {
     // Keep the mutex across the build: concurrent clients wait for one leader
     // instead of each enriching/encoding the same catalog on a miss.
