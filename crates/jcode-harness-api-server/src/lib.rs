@@ -35,6 +35,9 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 // bridge simply did not compile for Windows, so the SDK could not run there at
 // all.
 use jcode_transport::{Listener, Stream};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
 
 // Socket paths live in `jcode-harness-api` so clients and the bridge can never
 // resolve different directories (they once did, and the desktop app could not
@@ -300,10 +303,50 @@ pub async fn run_bridge(api_socket: PathBuf, legacy_socket: PathBuf) -> Result<(
         api_socket.display(),
         legacy_socket.display()
     );
+    // A bridge that outlives every API client becomes a stale endpoint once the
+    // daemon idle-exits: it still accepts the next connection, then closes it
+    // because the daemon socket is gone, and the SDK's ensure_runtime never
+    // respawns the daemon. Exit shortly after the last client leaves so the
+    // next launch starts a fresh bridge (and daemon, if needed).
+    let active_clients = Arc::new(AtomicUsize::new(0));
+    {
+        let active_clients = Arc::clone(&active_clients);
+        #[cfg(unix)]
+        let api_socket = api_socket.clone();
+        tokio::spawn(async move {
+            const TICK: Duration = Duration::from_secs(5);
+            const IDLE_TICKS_BEFORE_EXIT: u32 = 8; // 40 seconds with no clients
+            let mut idle_ticks = 0u32;
+            let mut ticker = tokio::time::interval(TICK);
+            ticker.tick().await;
+            loop {
+                ticker.tick().await;
+                if active_clients.load(Ordering::Relaxed) == 0 {
+                    idle_ticks += 1;
+                    if idle_ticks >= IDLE_TICKS_BEFORE_EXIT {
+                        #[cfg(unix)]
+                        let _ = std::fs::remove_file(&api_socket);
+                        std::process::exit(0);
+                    }
+                } else {
+                    idle_ticks = 0;
+                }
+            }
+        });
+    }
     loop {
         let (stream, _) = listener.accept().await?;
         let legacy = legacy_socket.clone();
+        let clients = Arc::clone(&active_clients);
+        clients.fetch_add(1, Ordering::Relaxed);
         tokio::spawn(async move {
+            struct ActiveGuard(Arc<AtomicUsize>);
+            impl Drop for ActiveGuard {
+                fn drop(&mut self) {
+                    self.0.fetch_sub(1, Ordering::Relaxed);
+                }
+            }
+            let _guard = ActiveGuard(clients);
             if let Err(error) = handle_api_client(stream, legacy).await {
                 eprintln!("harness API bridge: client ended: {error:#}");
             }
