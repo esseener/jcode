@@ -91,6 +91,7 @@ pub(super) struct Cursor {
     meta: Box<Metadata>,
     ids: Vec<u64>,
     wire: DefaultHasher,
+    tail: turn_notice::Tail,
 }
 
 #[derive(Deserialize)]
@@ -98,6 +99,8 @@ struct Entry {
     meta: Metadata,
     #[serde(default)]
     append_messages: Vec<crate::session::StoredMessage>,
+    #[serde(default)]
+    append_replay_events: Vec<crate::session::StoredReplayEvent>,
 }
 
 // Every save writes a complete metadata record. Require the non-optional
@@ -110,6 +113,11 @@ struct Metadata {
     custom_title: Option<String>,
     updated_at: DateTime<Utc>,
     model: Option<String>,
+    provider_key: Option<String>,
+    runtime: Option<String>,
+    route_api_method: Option<String>,
+    #[serde(default)]
+    allow_account_failover: bool,
     working_dir: Option<String>,
     #[serde(rename = "is_canary")]
     _is_canary: bool,
@@ -128,6 +136,12 @@ impl Metadata {
             custom_title: session.custom_title.as_deref().map(str::trim).map(field),
             updated_at: session.updated_at,
             model: session.model.as_deref().map(field),
+            // Route details are only needed while parsing a journal delta.
+            // Retain the eligibility bit in Tail, never an account label.
+            provider_key: None,
+            runtime: None,
+            route_api_method: None,
+            allow_account_failover: false,
             working_dir: session.working_dir.as_deref().map(field),
             _is_canary: session.is_canary,
             // Require a valid status when parsing a record but never retain
@@ -156,6 +170,7 @@ impl Metadata {
 pub(super) struct Prepared {
     pub session: Session,
     pub messages: Vec<WireMessage>,
+    pub tail: turn_notice::Tail,
     pub loaded_snapshot: bool,
     pub uploaded: usize,
     pub fingerprint: u64,
@@ -213,6 +228,7 @@ impl Cursor {
         Some(Prepared {
             session,
             messages,
+            tail: self.tail,
             loaded_snapshot: false,
             uploaded: self.ids.len(),
             fingerprint: self.wire.finish(),
@@ -237,6 +253,7 @@ impl Cursor {
                 return None;
             }
             *self.meta = entry.meta;
+            self.tail.replay(&entry.append_replay_events);
             for message in entry.append_messages {
                 if self.ids.len() == MAX_MESSAGES
                     || message
@@ -257,6 +274,11 @@ impl Cursor {
             }
         }
         let mut session = self.meta.session(id, self.created_at);
+        session.provider_key = self.meta.provider_key.take();
+        session.runtime = self.meta.runtime.take();
+        session.route_api_method = self.meta.route_api_method.take();
+        session.allow_account_failover = self.meta.allow_account_failover;
+        self.tail.pinned = pinned_hosted_subscription(&session);
         *self.meta = Metadata::from_session(&session)?;
         session.messages = appended;
         let messages: Vec<_> = wire_payload::wire_range(&session.messages, offset).collect();
@@ -265,6 +287,8 @@ impl Cursor {
         }
         for message in &messages {
             message.hash(&mut self.wire);
+            self.tail
+                .observe(message, session.messages[message.seq - offset].timestamp);
         }
         Some((session, messages))
     }
@@ -291,7 +315,11 @@ pub(super) fn prepare(
     #[cfg(test)]
     SNAPSHOT_LOADS.set(SNAPSHOT_LOADS.get() + 1);
     let session = Session::load_from_path(path)?;
-    if session.is_debug || session.messages.is_empty() {
+    // A new phone session can be truly empty or contain only the daemon's
+    // hidden initialization/fork notice. Use the normal metadata-only upload,
+    // retry and opt-out paths. Never publish an unrelated blank panel.
+    let include_empty = session.created_from_phone && session.id == id;
+    if session.is_debug || (session.messages.is_empty() && !include_empty) {
         return Ok(None);
     }
     let rendered = incremental_cache::render(&session, progress);
@@ -300,9 +328,17 @@ pub(super) fn prepare(
     // The delta can be empty on a rename, and the stored count includes
     // hidden context. Check the full wire fingerprint before seeding a
     // cursor, so append-only updates always start from visible history.
-    if rendered.messages.is_empty() && fingerprint == DefaultHasher::new().finish() {
+    if !include_empty
+        && rendered.messages.is_empty()
+        && fingerprint == DefaultHasher::new().finish()
+    {
         return Ok(None);
     }
+    // Replay events can change without modifying any source message. Resolve
+    // them after prefix verification, even on a warm wire-cache hit.
+    let mut tail = rendered.tail;
+    tail.pinned = pinned_hosted_subscription(&session);
+    tail.replay(&session.replay_events);
     let cursor = prior.and_then(|stamp| {
         if session.id != id || uploaded > MAX_MESSAGES || rendered.external_images {
             return None;
@@ -321,11 +357,13 @@ pub(super) fn prepare(
             meta: Box::new(Metadata::from_session(&session)?),
             ids,
             wire: rendered.wire,
+            tail,
         })
     });
     Ok(Some(Prepared {
         session,
         messages: rendered.messages,
+        tail,
         loaded_snapshot: true,
         uploaded,
         fingerprint,

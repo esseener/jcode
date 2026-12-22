@@ -9,11 +9,22 @@ use tokio::sync::{Notify, watch};
 #[derive(Default)]
 pub(super) struct LiveProgress {
     data: StdMutex<LiveTurnProgress>,
+    delivery_observer: std::sync::OnceLock<Box<dyn Fn() + Send + Sync>>,
     pub(super) changed: Notify,
     inbox_ready: Notify,
+    /// The submitting relay can only resync its own named login. Never put
+    /// this authorization in a serializable progress or recovery snapshot.
+    pub(super) renewal_account: std::sync::OnceLock<String>,
 }
 
 impl LiveProgress {
+    pub(super) fn response_failed(&self) {
+        self.snapshot().delivery_lost = true;
+        if let Some(observe) = self.delivery_observer.get() {
+            observe();
+        }
+    }
+
     pub(super) fn snapshot(&self) -> std::sync::MutexGuard<'_, LiveTurnProgress> {
         self.data.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -56,6 +67,13 @@ pub struct LiveTurnProgress {
     /// Model of the same accepted native inference, not the submitted route.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub served_model: Option<String>,
+    /// Full session estimate, never a delta or evidence of work on this turn.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "jcode_provider_core::deserialize_session_api_cost"
+    )]
+    pub session_api_cost: Option<jcode_provider_core::SessionApiCost>,
     /// In-process SSE buffering and ordering, never replayable agent activity.
     #[doc(hidden)]
     #[serde(skip)]
@@ -64,6 +82,13 @@ pub struct LiveTurnProgress {
     /// worker, absent means unchanged on a delta (or an older gateway).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub execution_machine: Option<String>,
+    /// Display history independent of selection and inference activity.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "jcode_provider_core::deserialize_execution_environments"
+    )]
+    pub execution_environments: Option<Vec<jcode_provider_core::ExecutionEnvironment>>,
     /// An optional display hint, independent of assistant output and replay safety.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub silent_video_preview: bool,
@@ -104,13 +129,31 @@ pub struct LiveTurnProgress {
     /// This is per-leg transport state, not work or client-visible progress.
     #[serde(skip)]
     pub delivery_lost: bool,
-    /// A durable worker assignment or an admitted handoff can predate any
-    /// model output on the current SSE connection.
+    /// A durable worker assignment, an admitted handoff or a requested vault
+    /// write can predate any model output on the current SSE connection.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub committed: bool,
 }
 
 impl LiveTurnProgress {
+    /// Register the live executor's one local delivery-loss observer. This is
+    /// only a hint to recheck a related connection, never cancellation or
+    /// authorization to run work. Detached viewers cannot trigger this signal.
+    pub fn on_delivery_loss(observe: impl Fn() + Send + Sync + 'static) {
+        let Some(progress) = current_progress() else {
+            return;
+        };
+        // Serialize registration with a failed initial flush. Never invoke
+        // external code with the progress lock held.
+        let snapshot = progress.snapshot();
+        if snapshot.delivery_lost {
+            drop(snapshot);
+            observe();
+        } else {
+            progress.delivery_observer.get_or_init(|| Box::new(observe));
+        }
+    }
+
     /// Status and todo snapshots may arrive before inference even starts.
     pub fn observed_work(&self) -> bool {
         self.committed
@@ -231,6 +274,27 @@ impl LiveVaultSync {
                 p.seq += 1;
             });
         }
+    }
+
+    /// A local OAuth refresh may already have superseded the proxy's login.
+    /// Asking for a vault write is itself a side effect. Commit to this turn
+    /// before emitting the request, even if inference hasn't started yet.
+    pub fn request_renewal(&self, account_key: &str) -> bool {
+        let Some(progress) = self.0.upgrade() else {
+            return false;
+        };
+        if progress.renewal_account.get().map(String::as_str) != Some(account_key) {
+            return false;
+        }
+        progress.update(|p| {
+            if p.delivery_lost || p.vault_sync_requested {
+                return false;
+            }
+            p.committed = true;
+            p.vault_sync_requested = true;
+            p.seq += 1;
+            true
+        })
     }
 
     pub fn request(&self) -> bool {
@@ -430,6 +494,18 @@ impl TurnCancellations {
         true
     }
 
+    /// Only for reattaching the authenticated tenant to this specific session.
+    /// Legacy, untokened turns still count as busy, but cannot be reattached.
+    pub(super) fn active_turn_id(&self, tenant: &str, session: &str) -> Option<String> {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .active
+            .keys()
+            .find(|(owner, id, _)| owner == tenant && id == session)
+            .map(|(_, _, token)| token.clone())
+    }
+
     /// Only identities leave the registry, never turn/cancellation tokens.
     pub(super) fn working_sessions(&self) -> Vec<(String, String)> {
         self.0
@@ -512,8 +588,10 @@ impl TurnCancellations {
         Some(LiveTurnProgress {
             served_account: None,
             served_model: None,
+            session_api_cost: None,
             serving_updates: Default::default(),
             execution_machine: None,
+            execution_environments: None,
             silent_video_preview: p.silent_video_preview,
             text: p.text.clone(),
             events: p.events.clone(),
@@ -553,7 +631,12 @@ impl TurnCancellations {
         Some(p.clone())
     }
 
-    fn live_progress(&self, tenant: &str, session: &str, token: &str) -> Option<Arc<LiveProgress>> {
+    pub(super) fn live_progress(
+        &self,
+        tenant: &str,
+        session: &str,
+        token: &str,
+    ) -> Option<Arc<LiveProgress>> {
         let state = self.0.lock().unwrap_or_else(|error| error.into_inner());
         let key = crate::isolation::turn_key(tenant, session, token);
         state
@@ -922,6 +1005,27 @@ mod tests {
             assert_eq!(p.seq as usize, p.events.len());
             assert!(p.observed_work());
         }
+    }
+
+    #[tokio::test]
+    async fn renewal_is_once_for_the_submitting_account_and_only_on_a_live_stream() {
+        let root = Arc::new(LiveProgress::default());
+        let sync = with_live_progress(root.clone(), async { LiveVaultSync::capture() }).await;
+        assert!(!sync.request_renewal("claude:a"));
+        root.renewal_account.set("claude:a".into()).unwrap();
+        assert!(!sync.request_renewal("claude:b"));
+        assert!(!sync.request_renewal("openai:a"));
+        root.snapshot().delivery_lost = true;
+        assert!(!sync.request_renewal("claude:a"));
+        assert!(!root.snapshot().observed_work());
+        root.snapshot().delivery_lost = false;
+        assert!(sync.request_renewal("claude:a"));
+        assert!(!sync.clone().request_renewal("claude:a"));
+        let p = root.snapshot();
+        assert!(p.committed && p.vault_sync_requested);
+        assert_eq!(p.seq, 1);
+        let encoded = serde_json::to_string(&*p).unwrap();
+        assert!(!encoded.contains("claude:a") && !encoded.contains("vault_sync_requested"));
     }
 
     #[tokio::test]

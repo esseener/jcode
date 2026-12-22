@@ -1564,6 +1564,35 @@ impl Provider for AnthropicProvider {
             .clone()
     }
 
+    fn implicit_oauth_account_label(&self) -> Option<String> {
+        if self.tenant.is_some() {
+            return None;
+        }
+        // Match get_oauth_access_token's five-minute refresh margin and
+        // external source precedence. A global switch does not evict a live
+        // cached bearer, and an imported token need not be a saved account.
+        let cached = self.credentials.try_read().ok()?;
+        let loaded;
+        let (access, refresh) = match cached.as_ref() {
+            Some(creds) if creds.expires_at > chrono::Utc::now().timestamp_millis() + 300_000 => {
+                (&creds.access_token, &creds.refresh_token)
+            }
+            _ => {
+                loaded = self.load_oauth_credentials().ok()?;
+                (&loaded.access_token, &loaded.refresh_token)
+            }
+        };
+        let mut matches = auth::claude::list_accounts()
+            .ok()?
+            .into_iter()
+            .filter(|account| {
+                (!access.is_empty() && *access == account.access)
+                    || (!refresh.is_empty() && *refresh == account.refresh)
+            });
+        let first = matches.next()?;
+        matches.next().is_none().then_some(first.label)
+    }
+
     fn active_oauth_account_email(&self) -> Option<String> {
         if self.tenant.is_some() {
             return None;
@@ -2200,13 +2229,21 @@ async fn stream_response(
     if !response.status().is_success() {
         let status = response.status();
         let retry_after = jcode_provider_core::retry_after::retry_after(response.headers());
+        let reset = if is_oauth && status.as_u16() == 429 {
+            jcode_base::usage::anthropic_response_quota_reset_unix_ms(response.headers())
+        } else {
+            None
+        };
         let error_text = jcode_base::util::http_error_body(response, "HTTP error").await;
         let retry_after =
             retry_after.or_else(|| jcode_provider_core::retry_after::retry_after_body(&error_text));
-        return Err(jcode_provider_core::retry_after::error_with_retry_after(
-            format!("Anthropic API error ({}): {}", status, error_text),
-            retry_after,
-        ));
+        return Err(
+            jcode_provider_core::retry_after::error_with_provider_timing(
+                format!("Anthropic API error ({}): {}", status, error_text),
+                retry_after,
+                reset,
+            ),
+        );
     }
 
     *response_accepted = true;
@@ -2249,7 +2286,15 @@ async fn stream_response(
         while let Some(event) = parse_sse_event(&mut buffer) {
             let events = process_sse_event(&event, &mut sse_state, is_oauth);
             if event.event_type == "message_stop" {
-                usage_recording::record(usage_label, &request.model, &sse_state).await;
+                if !direct_transport.tenant
+                    && (is_oauth || direct_transport.auth_mode != "none")
+                    && let Some(receipt) =
+                        usage_recording::record(is_oauth, usage_label, &request.model, &sse_state)
+                            .await
+                    && tx.send(Ok(receipt)).await.is_err()
+                {
+                    return Ok(());
+                }
                 usage_recording::send_final_usage(&tx, &sse_state).await;
                 return Ok(());
             }
@@ -2334,6 +2379,7 @@ struct SseStreamState {
     cache_creation_input_tokens: Option<u64>,
     served_model: Option<String>,
     service_tier: Option<String>,
+    speed: Option<String>,
     cache_creation_5m: Option<u64>,
     cache_creation_1h: Option<u64>,
     /// Lowercased base id of the model we asked for, so `message_start` can flag

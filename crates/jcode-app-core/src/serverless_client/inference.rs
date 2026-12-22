@@ -3,7 +3,9 @@
 use super::*;
 use crate::message::StreamEvent;
 use crate::provider::Provider;
-use std::sync::{Arc, LazyLock, Mutex, Weak};
+use jcode_provider_core::SimpleCompletionUsage;
+use jcode_serverless::gateway::ResponseUsage;
+use std::sync::{Arc, LazyLock, Mutex};
 use tokio::sync::watch;
 
 /// One replaceable snapshot. A model refinement can arrive before the client
@@ -18,9 +20,24 @@ pub(super) struct WorkerRoute {
 
 struct ActiveBinding {
     session: String,
-    provider: Weak<dyn Provider>,
+    // complete() returns an owned stream. Its submission can outlive the
+    // wrapper that selected the provider, even before the first reverse RPC.
+    // Keep that exact instance, never resolve a replacement from credentials.
+    provider: Arc<dyn Provider>,
     route: watch::Sender<WorkerRoute>,
     call: u64,
+    response: Option<LocalResponse>,
+}
+
+impl ActiveBinding {
+    fn advance(&mut self) {
+        self.call = self.call.wrapping_add(1);
+        self.response = None;
+        self.route.send_replace(WorkerRoute {
+            call: self.call,
+            ..Default::default()
+        });
+    }
 }
 
 static ACTIVE: LazyLock<Mutex<HashMap<String, ActiveBinding>>> = LazyLock::new(Default::default);
@@ -36,9 +53,10 @@ impl Binding {
         let key = uuid::Uuid::new_v4().to_string();
         let binding = ActiveBinding {
             session: session.into(),
-            provider: Arc::downgrade(provider),
+            provider: Arc::clone(provider),
             route,
             call: 0,
+            response: None,
         };
         ACTIVE
             .lock()
@@ -46,40 +64,198 @@ impl Binding {
             .insert(key.clone(), binding);
         Self(key)
     }
-}
-impl Drop for Binding {
-    fn drop(&mut self) {
+
+    /// Revoke atomically with final RPC settlement, but release the provider
+    /// outside the registry lock. The turn guard owns the only registration.
+    fn retire(&self) -> Option<ActiveBinding> {
         ACTIVE
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .remove(&self.0);
+            .remove(&self.0)
+    }
+
+    pub(super) fn take_response(self) -> Option<LocalResponse> {
+        self.retire()?.response
+    }
+
+    #[cfg(test)]
+    fn response_usage(&self) -> Option<ResponseUsage> {
+        ACTIVE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&self.0)?
+            .response
+            .as_ref()
+            .map(|response| response.counters)
+    }
+}
+impl Drop for Binding {
+    fn drop(&mut self) {
+        drop(self.retire());
     }
 }
 
-type BoundInference<Observer> = (Arc<dyn Provider>, Observer);
+/// Invalidate both completed evidence and late callbacks from before a handoff.
+pub(super) fn reset_response_usage(binding: &str, session: &str) {
+    let mut bindings = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(active) = bindings.get_mut(binding).filter(|b| b.session == session) {
+        active.advance();
+    }
+}
+
+pub(crate) struct InferenceObserver(Option<Arc<Coordinator>>);
+
+struct Coordinator {
+    binding: String,
+    call: u64,
+    draft: Mutex<Measurement>,
+}
+
+/// Process-local evidence from the already settled provider. No serialization
+/// and no path through the gateway or the reverse-worker protocol. Keeping at
+/// most two actual receipts preserves duplicate ambiguity without adding them.
+pub(super) struct LocalResponse {
+    pub counters: ResponseUsage,
+    pub receipts: Vec<Option<u64>>,
+}
+
+#[derive(Default)]
+struct Measurement {
+    usage: SimpleCompletionUsage,
+    receipts: Vec<Option<u64>>,
+    ended: bool,
+    failed: bool,
+}
+
+impl Measurement {
+    fn completed(&mut self) -> Option<LocalResponse> {
+        if !self.ended || self.failed || self.usage.is_empty() {
+            return None;
+        }
+        let [
+            input_tokens,
+            output_tokens,
+            cache_read_input_tokens,
+            cache_creation_input_tokens,
+        ] = self.usage.counters();
+        let counters = ResponseUsage {
+            input_tokens,
+            output_tokens,
+            cache_read_input_tokens,
+            cache_creation_input_tokens,
+            input_includes_cache: self.usage.input_includes_cache,
+        };
+        Some(LocalResponse {
+            counters,
+            receipts: std::mem::take(&mut self.receipts),
+        })
+    }
+}
 
 pub(crate) fn bound_inference_provider(
     binding: &str,
     session: &str,
     coordinator: bool,
-) -> Result<BoundInference<impl Fn(&Result<StreamEvent>) + use<>>> {
+) -> Result<(Arc<dyn Provider>, InferenceObserver)> {
     let mut bindings = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
-    let (provider, active) = bindings
+    let active = bindings
         .get_mut(binding)
         .filter(|b| b.session == session)
-        .and_then(|b| Some((b.provider.upgrade()?, b)))
         .context("No active provider for this worker inference request")?;
     // A fork uses this same capability. It must neither publish a model nor
     // invalidate the coordinator's observer. A later root RPC supersedes it.
     let observer = coordinator.then(|| {
-        active.call = active.call.wrapping_add(1);
-        (binding.to_owned(), active.call)
+        active.advance();
+        Arc::new(Coordinator {
+            binding: binding.to_owned(),
+            call: active.call,
+            draft: Default::default(),
+        })
     });
-    let observe = move |item: &Result<StreamEvent>| {
-        let (Some((key, call)), Ok(event)) = (&observer, item) else {
-            return;
+    Ok((Arc::clone(&active.provider), InferenceObserver(observer)))
+}
+
+impl InferenceObserver {
+    /// Capture the same transport layout as the reverse RPC, after complete()
+    /// accepted the request. A different fork may switch providers mid-stream.
+    pub(crate) fn observe(&self, provider: &dyn Provider) -> impl Fn(&Result<StreamEvent>) + use<> {
+        let observer = self.0.clone();
+        let layout = jcode_provider_core::input_includes_cache(provider.name());
+        move |item: &Result<StreamEvent>| {
+            let Some(root) = &observer else { return };
+            match item {
+                Err(_) | Ok(StreamEvent::Error { .. }) => root.draft().failed = true,
+                Ok(StreamEvent::MeteredCost(nanos)) => {
+                    let mut draft = root.draft();
+                    if draft.receipts.len() < 2 {
+                        draft.receipts.push(*nanos);
+                    }
+                }
+                Ok(StreamEvent::MessageEnd { stop_reason }) => {
+                    let mut draft = root.draft();
+                    draft.ended = true;
+                    draft.failed |= stop_reason.as_deref().is_some_and(|reason| {
+                        let reason = reason.to_ascii_lowercase();
+                        reason.contains("cancel") || reason.contains("error") || reason == "failed"
+                    });
+                }
+                Ok(StreamEvent::TokenUsage {
+                    input_tokens,
+                    output_tokens,
+                    cache_read_input_tokens,
+                    cache_creation_input_tokens,
+                }) => {
+                    let usage = &mut root.draft().usage;
+                    usage.observe_cumulative(
+                        *input_tokens,
+                        *output_tokens,
+                        *cache_read_input_tokens,
+                        *cache_creation_input_tokens,
+                    );
+                    usage.input_includes_cache = layout;
+                }
+                Ok(
+                    event @ (StreamEvent::RetryRollback { .. } | StreamEvent::ServingRoute { .. }),
+                ) => {
+                    *root.draft() = Measurement::default();
+                    root.observe_route(event);
+                }
+                Ok(event) => root.observe_route(event),
+            }
+        }
+    }
+
+    /// Dropping a cancelled or failed RPC drops its draft. Only expose the
+    /// successful snapshot once the worker queues its terminal frame. Hold the
+    /// binding lock across that nonblocking send so the client can't race it.
+    pub(crate) fn finish(self, send_end: impl FnOnce() -> bool) -> bool {
+        let Some(root) = self.0 else {
+            return send_end();
         };
+        let Some(usage) = root.draft().completed() else {
+            return send_end();
+        };
+        let mut bindings = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
+        let sent = send_end();
+        if sent
+            && let Some(active) = bindings
+                .get_mut(&root.binding)
+                .filter(|a| a.call == root.call)
+        {
+            active.response = Some(usage);
+        }
+        sent
+    }
+}
+
+impl Coordinator {
+    fn draft(&self) -> std::sync::MutexGuard<'_, Measurement> {
+        self.draft.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn observe_route(&self, event: &StreamEvent) {
         match event {
+            StreamEvent::RetryRollback { .. } => {}
             StreamEvent::ServingRoute { model, .. } | StreamEvent::ResolvedModel { model }
                 if jcode_serverless::gateway::valid_served_model(model) => {}
             StreamEvent::UpstreamProvider { provider }
@@ -89,17 +265,23 @@ pub(crate) fn bound_inference_provider(
             _ => return,
         }
         let bindings = ACTIVE.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(active) = bindings.get(key).filter(|a| a.call == *call) else {
+        let Some(active) = bindings.get(&self.binding).filter(|a| a.call == self.call) else {
             return;
         };
         active.route.send_modify(|route| {
-            if route.call != *call || matches!(event, StreamEvent::ServingRoute { .. }) {
+            if route.call != self.call
+                || matches!(
+                    event,
+                    StreamEvent::ServingRoute { .. } | StreamEvent::RetryRollback { .. }
+                )
+            {
                 *route = WorkerRoute {
-                    call: *call,
+                    call: self.call,
                     ..Default::default()
                 };
             }
             match event {
+                StreamEvent::RetryRollback { .. } => {}
                 StreamEvent::ServingRoute { model, auth_method } => {
                     route.accepted = Some((model.clone(), *auth_method))
                 }
@@ -110,8 +292,7 @@ pub(crate) fn bound_inference_provider(
                 _ => unreachable!(),
             }
         });
-    };
-    Ok((provider, observe))
+    }
 }
 
 impl ServerlessGatewayProvider {

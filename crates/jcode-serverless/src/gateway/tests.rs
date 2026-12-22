@@ -1,5 +1,8 @@
 use super::*;
 
+#[path = "sandbox_tests.rs"]
+mod sandbox;
+
 #[test]
 fn legacy_turn_context_never_grants_automatic_account_rotation() {
     let context: TurnContext = serde_json::from_value(serde_json::json!({
@@ -74,14 +77,26 @@ async fn http_call_with_client_headers(
     version: Option<&str>,
     os: Option<&str>,
 ) -> String {
-    let mut sock = TcpStream::connect(addr).await.unwrap();
-    let mut req = format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\n");
+    let mut headers = String::new();
     if let Some(os) = os {
-        req.push_str(&format!("X-Jcode-Client-OS: {os}\r\n"));
+        headers.push_str(&format!("X-Jcode-Client-OS: {os}\r\n"));
     }
     if let Some(v) = version {
-        req.push_str(&format!("X-Jcode-Client-Version: {v}\r\n"));
+        headers.push_str(&format!("X-Jcode-Client-Version: {v}\r\n"));
     }
+    http_call_with_headers(addr, method, path, grant, body, &headers).await
+}
+
+async fn http_call_with_headers(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    grant: Option<&str>,
+    body: &str,
+    headers: &str,
+) -> String {
+    let mut sock = TcpStream::connect(addr).await.unwrap();
+    let mut req = format!("{method} {path} HTTP/1.1\r\nHost: localhost\r\n{headers}");
     if let Some(g) = grant {
         req.push_str(&format!("{GRANT_HEADER}: {g}\r\n"));
     }
@@ -434,6 +449,7 @@ async fn gateway_enforces_admin_token_body_limit_and_rate_limit() {
         Box::pin(async {
             Ok(TurnResult {
                 usage: Some(TurnUsage {
+                    response_usage: None,
                     execution_env: Some("private-station".into()),
                     execution_env_local: Some(false),
                     model: "measured-model".into(),
@@ -454,9 +470,11 @@ async fn gateway_enforces_admin_token_body_limit_and_rate_limit() {
         "http://127.0.0.1:8787".to_string(),
         signer.clone(),
         GatewayHandlers {
+            mobile_models: None,
             turn_admission: None,
             turn_executor: Some(exec),
             worker_attach: None,
+            mobile_device: None,
             account_verifier: None,
             reload_handler: None,
             admin_token: Some(SecretString::new("super-secret-admin")),
@@ -794,6 +812,7 @@ async fn gateway_recovers_inflight_checkpoints_on_boot_and_handles_event_driven_
         in_flight: true,
         pending_turn_id: Some("original-turn".into()),
         pending_dispatch: Some(uuid::Uuid::new_v4().to_string()),
+        continuity: None,
         updated_at_unix_s: now_unix_s(),
     };
     ctx.store()

@@ -355,6 +355,120 @@ pub(super) fn responses_sse(text: &str) -> String {
     )
 }
 
+#[tokio::test]
+async fn hosted_search_streams_one_input_before_exec_and_replays_the_final_items() -> Result<()> {
+    use crate::message::ContentBlock;
+    use serde_json::{Value, json};
+
+    let _sandbox = crate::auth::test_sandbox::AuthTestSandbox::new()?;
+    let search = json!({"type":"web_search_call","id":"ws_search","status":"completed",
+        "action":{"type":"search","queries":["rust", "cargo"],"intent":"Check releases",
+            "sources":[{"title":"Releases", "url":"https://example.org/releases"}]}});
+    let failed = json!({"type":"web_search_call","id":"ws_failed","status":"failed"});
+    let mut body = String::new();
+    for frame in [
+        json!({"type":"response.output_item.added","item":{"type":"web_search_call","id":"ws_search","status":"in_progress"}}),
+        json!({"type":"response.output_item.added","item":{"type":"web_search_call","id":"ws_failed","status":"searching"}}),
+        json!({"type":"response.output_item.added","item":{"type":"web_search_call","id":"ws_search","status":"searching"}}),
+        json!({"type":"response.output_item.done","item":failed}),
+        json!({"type":"response.output_item.done","item":search}),
+    ] {
+        body.push_str(&format!("data: {frame}\n\n"));
+    }
+    body.push_str(&responses_sse("Found it."));
+    let (release, gate) = tokio::sync::oneshot::channel();
+    let (provider, server) = native_mock(
+        "openai",
+        vec![
+            ("get /v1/vault/routing ", 200, openai_routing_response()),
+            (
+                "x-jcode-provider: openai\r\n",
+                200,
+                credential(PRIMARY_SECRET),
+            ),
+            (PRIMARY_SECRET, 200, body),
+        ],
+        Some(gate),
+    )
+    .await;
+    provider.set_model("openai-oauth@a:gpt-6.1-sol")?;
+    let mut agent = crate::agent::Agent::new(Arc::new(provider), crate::tool::Registry::empty());
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let turn = agent.run_once_streaming_mpsc("Look it up", vec![], None, tx);
+    let collect = async move {
+        let mut events = Vec::new();
+        let mut release = Some(release);
+        while let Some(event) = rx.recv().await {
+            let event = serde_json::to_value(event).unwrap();
+            if event["type"] == "tool_start" && event["id"] == "ws_search" {
+                // The provider cannot finish until the client sees this start.
+                release.take().unwrap().send(()).unwrap();
+            }
+            if event["type"].as_str().unwrap().starts_with("tool_") {
+                events.push(event);
+            }
+        }
+        events
+    };
+    let (result, events) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        tokio::join!(turn, collect)
+    })
+    .await?;
+    result?;
+    server.await?;
+    let timeline: Vec<_> = events
+        .iter()
+        .map(|e| (e["type"].as_str().unwrap(), e["id"].as_str().unwrap()))
+        .collect();
+    assert_eq!(
+        timeline,
+        [
+            ("tool_start", "ws_search"),
+            ("tool_start", "ws_failed"),
+            ("tool_exec", "ws_failed"),
+            ("tool_done", "ws_failed"),
+            ("tool_input", "ws_search"),
+            ("tool_exec", "ws_search"),
+            ("tool_done", "ws_search"),
+        ]
+    );
+    assert_eq!(events[0]["name"], "web_search");
+    assert_eq!(events[3]["output"], "Web search failed");
+    assert!(events[3]["error"].is_string());
+    assert!(events[6].get("error").is_none());
+    assert!(
+        events[6]["output"]
+            .as_str()
+            .unwrap()
+            .contains("https://example.org/releases")
+    );
+    let input: Value = serde_json::from_str(events[4]["delta"].as_str().unwrap())?;
+    assert_eq!(
+        input,
+        json!({"query":"rust, cargo", "queries":["rust", "cargo"], "intent":"Check releases"})
+    );
+    let session = agent.session_for_history();
+    let items: Vec<_> = session
+        .messages
+        .iter()
+        .flat_map(|m| &m.content)
+        .filter_map(|block| match block {
+            ContentBlock::ProviderNative { item, .. } => Some(item),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(items, [&failed, &search]);
+    let saved = agent
+        .get_history()
+        .into_iter()
+        .filter_map(|m| m.tool_data)
+        .find(|t| t.id == "ws_search")
+        .unwrap();
+    assert_eq!(saved.input, input);
+    assert_eq!(saved.intent.as_deref(), Some("Check releases"));
+    Ok(())
+}
+
 #[test]
 fn byok_manifest_auth_identity_is_authoritative() {
     assert!(account_oauth_mode("openai", "openai:legacy-account").unwrap());
@@ -518,59 +632,6 @@ async fn byok_automatic_source_rotates_but_manual_pin_does_not() {
 }
 
 #[tokio::test]
-async fn byok_openai_exact_legacy_oauth_refreshes_same_slot_once_on_initial_401() {
-    use futures::StreamExt;
-    let (provider, server) = openai_mock(vec![
-        ("get /v1/vault/routing ", 200, openai_routing_response()),
-        ("x-jcode-provider: openai#2\r\n", 200, credential(PRIMARY_SECRET)),
-        ("authorization: bearer sk-primary-regression-secret|model|gpt-future-native-2077", 401, "token expired".into()),
-        ("post /v1/vault/credential/refresh |rejected|sk-primary-regression-secret|slot|openai#2", 200,
-            serde_json::json!({"secret":ALTERNATE_SECRET,"routing_revision":1,"account_id":"renewed-account"}).to_string()),
-        ("authorization: bearer sk-alternate-regression-secret|model|gpt-future-native-2077", 200, responses_sse("renewed native response")),
-    ]).await;
-    provider
-        .set_model("openai-oauth@b:gpt-future-native-2077")
-        .unwrap();
-    let events: Vec<_> = provider
-        .complete(&[], &[], "", None)
-        .await
-        .unwrap()
-        .collect()
-        .await;
-    assert!(events.iter().all(Result::is_ok), "{events:?}");
-    assert!(events.iter().any(|event| matches!(event, Ok(StreamEvent::TextDelta(text)) if text == "renewed native response")));
-    server.await.unwrap();
-}
-
-#[tokio::test]
-async fn byok_anthropic_expired_403_renews_the_pinned_slot_once() {
-    use futures::StreamExt;
-    let (provider, server) = byok_mock(vec![
-        ("get /v1/vault/routing ", 200, routing_response()),
-        ("x-jcode-provider: anthropic#2\r\n", 200, credential(PRIMARY_SECRET)),
-        (PRIMARY_SECRET, 403, r#"{"error":{"type":"authentication_error","message":"OAuth token has expired"}}"#.into()),
-        ("post /v1/vault/credential/refresh |rejected|sk-primary-regression-secret|slot|anthropic#2", 200, credential(ALTERNATE_SECRET)),
-        (ALTERNATE_SECRET, 200, r#"{"content":[{"text":"renewed"}]}"#.into()),
-    ]).await;
-    provider
-        .set_model("claude-oauth@b:claude-sonnet-4-6")
-        .unwrap();
-    let events = provider
-        .complete(&[], &[], "", None)
-        .await
-        .unwrap()
-        .collect::<Vec<_>>()
-        .await;
-    server.await.unwrap();
-    assert!(
-        events
-            .iter()
-            .any(|e| matches!(e, Ok(StreamEvent::TextDelta(t)) if t == "renewed"))
-    );
-    assert_eq!(provider.serving_account_key().as_deref(), Some("claude:b"));
-}
-
-#[tokio::test]
 async fn byok_fork_retries_short_burst_before_touching_an_alternate() {
     use futures::StreamExt;
     let (provider, server) = openai_mock(vec![
@@ -631,66 +692,6 @@ async fn byok_primary_without_rotation_obeys_its_previous_cooldown() {
         .unwrap();
     server.await.unwrap();
     assert!(second.to_string().contains("cooling down"));
-}
-
-#[tokio::test]
-async fn byok_openai_explicit_api_identity_does_not_refresh_401() {
-    let mut routing: serde_json::Value = serde_json::from_str(&openai_routing_response()).unwrap();
-    routing["routing"]["failover_enabled"] = false.into();
-    routing["routing"]["routes"][0]["account_key"] = "openai-api".into();
-    let (provider, server) = openai_mock(vec![
-        ("get /v1/vault/routing ", 200, routing.to_string()),
-        (
-            "x-jcode-provider: openai\r\n",
-            200,
-            credential(PRIMARY_SECRET),
-        ),
-        (
-            PRIMARY_SECRET,
-            401,
-            format!("invalid API key {PRIMARY_SECRET} {TEST_GRANT}"),
-        ),
-    ])
-    .await;
-    let error = provider.complete(&[], &[], "", None).await.err().unwrap();
-    assert!(error.to_string().contains("401"));
-    assert!(!error.to_string().contains("renewal"));
-    assert!(!error.to_string().contains(PRIMARY_SECRET));
-    assert!(!error.to_string().contains(TEST_GRANT));
-    server.await.unwrap();
-}
-
-#[tokio::test]
-async fn byok_openai_second_401_does_not_refresh_again_or_leak_either_snapshot() {
-    let (provider, server) = openai_mock(vec![
-        ("get /v1/vault/routing ", 200, openai_routing_response()),
-        (
-            "x-jcode-provider: openai\r\n",
-            200,
-            credential(PRIMARY_SECRET),
-        ),
-        (PRIMARY_SECRET, 401, "token expired".into()),
-        (
-            "post /v1/vault/credential/refresh |rejected|sk-primary-regression-secret|slot|openai",
-            200,
-            credential(ALTERNATE_SECRET),
-        ),
-        (
-            ALTERNATE_SECRET,
-            401,
-            format!("invalid {PRIMARY_SECRET} {ALTERNATE_SECRET} {TEST_GRANT}"),
-        ),
-    ])
-    .await;
-    provider
-        .set_model("openai-oauth@a:gpt-future-native-2077")
-        .unwrap();
-    let error = provider.complete(&[], &[], "", None).await.err().unwrap();
-    assert!(error.to_string().contains("401"));
-    for secret in [PRIMARY_SECRET, ALTERNATE_SECRET, TEST_GRANT] {
-        assert!(!error.to_string().contains(secret));
-    }
-    server.await.unwrap();
 }
 
 #[path = "serverless_native_retry_tests.rs"]
@@ -1059,6 +1060,9 @@ async fn byok_legacy_manual_disabled_and_unknown_versions_never_guess_alternates
 
 #[path = "serverless_runtime/live_routes_tests.rs"]
 mod live_routes_tests;
+
+#[path = "serverless_runtime/renewal_tests.rs"]
+mod renewal_tests;
 
 #[path = "serverless_vault_revision_tests.rs"]
 mod vault_revision;

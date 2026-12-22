@@ -194,7 +194,8 @@ pub(super) async fn handle_tick(app: &mut App, remote: &mut RemoteConnection) ->
     app.maybe_capture_runtime_memory_heartbeat();
     app.maybe_release_idle_heap();
     needs_redraw |= app.poll_idle_hibernation();
-    if std::mem::take(&mut app.idle_hibernation.history_reload_needed) {
+    let hosted_refresh = server_events::take_hosted_refresh(app, remote);
+    if std::mem::take(&mut app.idle_hibernation.history_reload_needed) || hosted_refresh {
         // A discarded transcript or unusable delta needs a full replay. The
         // ordinary request leaves history loaded, so the reply gets discarded.
         match remote.refresh_ssh_history().await {
@@ -615,6 +616,10 @@ pub(super) async fn dispatch_due_remote_retry(
             "RECOVERY_RETRY_SEND_FAILED",
             "transport_write_failed",
         );
+        if app.hosted_input_guard() {
+            app.hold_hosted_sends(true);
+            return true;
+        }
         // User turns held by a rate limit were explicitly scheduled for retry
         // even if their initial send was not auto-retry.
         if let Some(pending) = app.rate_limit_pending_message.as_mut() {
@@ -736,12 +741,16 @@ async fn apply_terminal_event<B: Backend>(
                 if let Some(selection) = app.pending_route_selection.take() {
                     app.cancel_pending_provider_failover("Provider auto-switch canceled");
                     app.pending_model_switch = None;
-                    match remote.set_route_selection(selection.clone()).await {
+                    let retry_failed_input = app.pending_fallback_resend.is_some();
+                    match remote
+                        .set_route_selection_with_retry(selection.clone(), retry_failed_input)
+                        .await
+                    {
                         Ok(id) => {
                             // Manual fallback offers use unrestricted SetRoute,
                             // but need the same exact acknowledgement fence as
                             // automatic failover before releasing their resend.
-                            if app.pending_fallback_resend.is_some() {
+                            if retry_failed_input {
                                 app.pending_automatic_failover_route = Some(selection);
                                 app.pending_automatic_failover_request_id = Some(id);
                                 app.pending_automatic_failover_started = Some(Instant::now());
@@ -1269,9 +1278,11 @@ pub(super) fn handle_disconnect(
     app.soft_interrupt_recovery = None;
     state.last_disconnect_reason = Some(detail.clone());
 
-    let scheduled_retry =
-        app.schedule_pending_remote_retry(&format!("⚡ Connection lost ({detail})."));
-    if !scheduled_retry {
+    if app.hosted_input_guard() {
+        // Losing the daemon socket says nothing about admission at the
+        // gateway. Idle history after reconnect is not proof of rejection.
+        app.hold_hosted_sends(app.hosted_send_in_flight());
+    } else if !app.schedule_pending_remote_retry(&format!("⚡ Connection lost ({detail}).")) {
         // A queued follow-up that was already dispatched (dequeued into an
         // in-flight send) has no auto-retry path. Dropping it here would lose
         // the user's queued message when a reload/disconnect races the
@@ -1686,7 +1697,12 @@ pub(super) async fn detect_and_cancel_stall(app: &mut App, remote: &mut RemoteCo
                 }
             }
             let stall_desc = format_stall_duration(stall_timeout);
-            if !app.schedule_pending_remote_retry(&format!(
+            if app.hosted_input_guard() {
+                app.hold_hosted_sends(app.rate_limit_pending_message.is_some());
+                app.push_display_message(DisplayMessage::system(format!(
+                    "Stream stalled (no response for {stall_desc}). Cancellation requested. Reopen the chat to check the result. Nothing was resent."
+                )));
+            } else if !app.schedule_pending_remote_retry(&format!(
                 "⚠ Stream stalled (no response for {stall_desc}). Processing cancelled.",
             )) {
                 // Keep a dispatched-but-unfinished queued follow-up on the

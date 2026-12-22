@@ -30,7 +30,8 @@ pub use usage::LiveAccountUsage;
 #[path = "mobile_runner_poll_tests.rs"]
 mod poll_tests;
 pub use local::{
-    LiveSession, LocalSessionHost, MAX_REPORTED_SESSIONS, run_local_once, spawn_local_runner,
+    LiveSession, LocalSessionAction, LocalSessionActions, LocalSessionHost, MAX_REPORTED_SESSIONS,
+    enabled as local_commands_enabled, run_local_once, spawn_local_runner,
 };
 #[path = "mobile_runner_process.rs"]
 mod process;
@@ -85,6 +86,9 @@ pub struct MobileCommand {
     pub kind: String,
     pub session_id: Option<String>,
     pub text: String,
+    /// Supplied only by an opted-in phone on a single local message.
+    #[serde(default)]
+    pub supports_inline_html: bool,
     #[serde(default)]
     pub images: Vec<MobileImage>,
     #[serde(default)]

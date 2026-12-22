@@ -2,6 +2,14 @@
 use std::collections::HashSet;
 
 pub const CAP_TURNS_V1: &str = "turns.v1";
+/// Direct Cloud chat, independent of a mobile SSH relay or execution lease.
+pub const CAP_MOBILE_CLOUD_V1: &str = "mobile.cloud.v1";
+/// Observe an original hosted session and continue only its verified revision.
+pub const CAP_NATIVE_CONTINUITY_V1: &str = "native.continuity.v1";
+/// Explicitly shared, account-verified laptop workers for direct Cloud chats.
+pub const CAP_MOBILE_DEVICE_V1: &str = "mobile.device.v1";
+/// Request-local sandbox access for a native turn with a matching account bearer.
+pub const CAP_ENV_SANDBOX_V1: &str = "env.sandbox.v1";
 pub const CAP_WORKER_INFERENCE_V1: &str = "worker_inference.v1";
 pub const CAP_WORKER_CALLBACKS_V1: &str = "worker_callbacks.v1";
 /// Credential-bearing sign-ins preserve identities backing active native turns.
@@ -15,6 +23,8 @@ pub const CAP_EXACT_ROUTE_V1: &str = "exact_route.v1";
 pub const CAP_VIDEO_INPUT_V1: &str = "video_input.v1";
 pub const CAP_JARVIS_V1: &str = "jarvis.v1";
 pub const CAP_TURN_CONTEXT_V1: &str = "turn_context.v1";
+/// Enforces a per-turn tool ceiling, including nested calls and hosted workers.
+pub const CAP_TOOL_SCOPE_V1: &str = "tool_scope.v1";
 pub const CAP_TURN_CONTROLS_V1: &str = "turn_controls.v1";
 pub const CAP_TURN_CANCEL_V1: &str = "turns.cancel.v1";
 pub const CAP_IDLE_CLOSE_V1: &str = "worker.idle_close.v1";
@@ -29,11 +39,16 @@ pub use jcode_provider_core::recovery::HOSTED_NO_REPLAY;
 
 pub const SERVER_SUPPORTED_CAPABILITIES: &[&str] = &[
     CAP_TURNS_V1,
+    CAP_MOBILE_CLOUD_V1,
+    CAP_NATIVE_CONTINUITY_V1,
+    CAP_MOBILE_DEVICE_V1,
+    CAP_ENV_SANDBOX_V1,
     "client_view.v1",
     "handoff.v1",
     "handoff.guarded.v1",
     "handoff.delivery.v1",
     CAP_TURN_CONTEXT_V1,
+    CAP_TOOL_SCOPE_V1,
     CAP_VIDEO_INPUT_V1,
     CAP_JARVIS_V1,
     CAP_TURN_CONTROLS_V1,

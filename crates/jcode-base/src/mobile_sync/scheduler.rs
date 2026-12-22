@@ -113,6 +113,7 @@ impl Job {
         let journal::Prepared {
             session,
             mut messages,
+            tail,
             loaded_snapshot,
             uploaded,
             fingerprint,
@@ -127,6 +128,7 @@ impl Job {
             messages = Vec::new();
         } else if target.source == "local" && session.id == self.id {
             commits::observe(&session, uploaded);
+            next.turn_notice = tail.project(&mut messages, uploaded, &self.progress);
         }
         next.uploaded = uploaded;
         next.fingerprint = Some(fingerprint);
@@ -160,6 +162,12 @@ impl Job {
             todos: Some(&todos),
             messages: &[],
         };
+        // Blank sessions can have zero uploaded messages even after an ACK.
+        // Only initial progress identifies the first upload, not the count.
+        let first_local_phone_upload = session.created_from_phone
+            && target.source == "local"
+            && session.id == self.id
+            && self.progress == SessionProgress::default();
         // Neither raw messages nor large replay/context vectors survive HTTP.
         drop(session);
         // A cold read of a large checkpoint can strand hundreds of MiB in
@@ -176,7 +184,12 @@ impl Job {
             .accepted
             .as_ref()
             .map_or(0, |a| a.offset(&self.progress, &messages));
-        let mut chunks = message_chunks(&messages[offset..]);
+        let row_limit = if first_local_phone_upload {
+            MAX_INITIAL_PHONE_MESSAGES_PER_UPLOAD
+        } else {
+            MAX_MESSAGES_PER_UPLOAD
+        };
+        let mut chunks = message_chunks(&messages[offset..], row_limit);
         // Preserve title, todos (including []), updated_at and other metadata
         // even when there are no new visible messages.
         if chunks.is_empty() {
@@ -205,6 +218,9 @@ impl Job {
                 }));
             }
             *sent += chunk.len();
+        }
+        if first_local_phone_upload && sync_still_enabled(target.generation) {
+            LOCAL_PHONE_SESSION_UPLOADED.notify_one();
         }
         Outcome::Uploaded {
             transcript: (!self.metadata_only).then_some(next),

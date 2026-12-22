@@ -53,13 +53,19 @@ impl ReturnPaths {
     ) -> Result<()> {
         let mut requests = NativeToolRequests::default();
         let mut ended = false;
+        // Capture the accepted transport once per RPC. The active selection
+        // may change before the stream is drained, including on another fork.
+        let includes_cache = jcode_provider_core::input_includes_cache(provider.name());
         while let Some(event) = stream.next().await {
             let event = event?;
             // Input hashes and local authentication observations are not part
             // of the negotiated worker protocol. Keep the rest of the stream.
             if matches!(
                 event,
-                StreamEvent::CacheObservation(_) | StreamEvent::ServingRoute { .. }
+                StreamEvent::CacheObservation(_)
+                    | StreamEvent::InputIncludesCache(_)
+                    | StreamEvent::ServingRoute { .. }
+                    | StreamEvent::MeteredCost(_)
             ) {
                 continue;
             }
@@ -102,6 +108,11 @@ impl ReturnPaths {
                 results
                     .send(Frame::InferEvent {
                         id,
+                        input_includes_cache: if matches!(event, StreamEvent::TokenUsage { .. }) {
+                            includes_cache
+                        } else {
+                            None
+                        },
                         event: Box::new(event),
                     })
                     .map_err(|_| anyhow::anyhow!("inference writer disconnected"))?;

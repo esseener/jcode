@@ -33,10 +33,11 @@ pub use jcode_compaction_core::{
     MANUAL_COMPACT_MIN_THRESHOLD, MIN_TURNS_TO_KEEP, PAYLOAD_IMAGE_CHAR_BUDGET,
     RECENT_TURNS_TO_KEEP, SEMANTIC_EMBED_CACHE_CAPACITY, SUMMARY_PROMPT, SYSTEM_OVERHEAD_TOKENS,
     Summary, TOKEN_HISTORY_WINDOW, build_compaction_prompt, build_emergency_summary_text,
-    compacted_summary_text_block, content_char_count, effective_context_tokens_from_usage,
-    emergency_strip_large_images, emergency_truncate_large_payloads, estimate_compaction_tokens,
-    is_context_limit_error, is_image_rejection_error, is_request_payload_too_large_error,
-    mean_embedding, message_char_count, reusable_cache_tokens_from_usage, safe_compaction_cutoff,
+    checked_prompt_tokens, compacted_summary_text_block, content_char_count,
+    effective_context_tokens_from_usage, emergency_strip_large_images,
+    emergency_truncate_large_payloads, estimate_compaction_tokens, is_context_limit_error,
+    is_image_rejection_error, is_request_payload_too_large_error, mean_embedding,
+    message_char_count, reusable_cache_tokens_from_usage, safe_compaction_cutoff,
     semantic_cache_key, semantic_goal_text, semantic_message_text, strip_large_images_in_contents,
     summary_payload_char_count,
 };
@@ -200,8 +201,10 @@ impl CompactionManager {
             active_provider: None,
             token_history: VecDeque::with_capacity(TOKEN_HISTORY_WINDOW + 1),
             turns_since_last_compact: 0,
-            embedding_history: VecDeque::with_capacity(EMBEDDING_HISTORY_WINDOW + 1),
-            semantic_embed_cache: HashMap::with_capacity(SEMANTIC_EMBED_CACHE_CAPACITY),
+            // Multiple registries can exist per agent. Only semantic
+            // compaction needs these buffers, and many never see a message.
+            embedding_history: VecDeque::new(),
+            semantic_embed_cache: HashMap::new(),
             semantic_embed_cache_counter: 0,
             last_omitted_request_images: 0,
         }
@@ -921,6 +924,12 @@ impl CompactionManager {
     /// Store provider-reported input token usage for compaction decisions.
     pub fn update_observed_input_tokens(&mut self, tokens: u64) {
         self.observed_input_tokens = Some(tokens);
+    }
+
+    /// The active transcript no longer has a provider measurement. Keep the
+    /// estimator and its calibration, but do not use the old prompt as a floor.
+    pub fn clear_observed_input_tokens(&mut self) {
+        self.observed_input_tokens = None;
     }
 
     /// Best-effort current token count using the caller's messages.

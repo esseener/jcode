@@ -28,11 +28,13 @@ fn interleave_relay_preserves_roles_and_accepts_legacy_snapshots() {
                 content,
                 display_role,
                 client_ids,
+                local_attachments,
             } = event
             else {
                 panic!("not an interleave")
             };
             assert_eq!(content, "same");
+            assert!(local_attachments.0.is_empty());
             (
                 display_role.as_deref(),
                 client_ids.first().map(String::as_str),
@@ -238,9 +240,7 @@ async fn legacy_text_overlap_and_sparse_frame_state_survive_sse_and_receipt() {
     }
     out.extend(relay.progress(snapshot("aé!z"), "test"));
     assert!(matches!(&out[..], [
-        S::TextDelta(a), S::TokenUsage { input_tokens: Some(42), .. }, S::TextDelta(b),
-        S::TokenUsage { input_tokens: Some(42), output_tokens: Some(7), .. },
-        S::TokenUsage { input_tokens: Some(42), output_tokens: Some(7), .. }, S::TextDelta(c)
+        S::TextDelta(a), S::TextDelta(b), S::TextDelta(c)
     ] if a == "aé" && b == "!" && c == "z"));
     assert_eq!(relay.final_rest("aé!z.".into()), ".");
 }

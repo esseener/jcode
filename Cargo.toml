@@ -1,6 +1,6 @@
 [package]
 name = "jcode"
-version = "1.11.0"
+version = "1.11.8"
 description = "Possibly the greatest coding agent ever built — blazing-fast TUI, multi-model, swarm coordination, 30+ tools"
 edition = "2024"
 autobins = false
@@ -312,6 +312,11 @@ incremental = true
 inherits = "release"
 opt-level = 0
 
+# The dashboard installer ships selfdev. Its per-second status decoder and
+# indexes are monomorphized here, not in serde_json or the terminal backend.
+[profile.selfdev.package."jcode-serverless-tui"]
+opt-level = 2
+
 # Full LTO release for stable/distribution builds
 [profile.release-lto]
 inherits = "release"
@@ -376,6 +381,11 @@ opt-level = 3
 
 [profile.release.package."jcode-fuzzy"]
 opt-level = 3
+
+# Keep the Unicode case-folding table in one codegen unit. Otherwise the
+# loader relocates two copies (~69 KiB extra private RAM per process).
+[profile.release.package."regex-syntax"]
+codegen-units = 1
 
 # Keep the terminal render stack optimized even in dev/selfdev/test builds.
 #

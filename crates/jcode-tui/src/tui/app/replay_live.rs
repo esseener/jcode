@@ -20,7 +20,14 @@ pub(super) fn start(app: &mut App, events: &mut Vec<(u64, ReplayEvent)>) -> Opti
     if !facts.snapshot && facts.live_progress.is_none() {
         return None;
     }
+    let show_header = facts.snapshot && !facts.background;
     render(app, std::mem::take(events));
+    if show_header {
+        // Start at the same scrollable header even for long conversations.
+        // The first draw tells us whether the entire transcript already fits.
+        app.scroll_offset = 0;
+        app.auto_scroll_paused = true;
+    }
     Some(Updates {
         path: jcode_env::var_os("JCODE_REPLAY_UPDATE_FILE")?.into(),
         last_update: None,
@@ -45,6 +52,9 @@ impl Updates {
 }
 
 pub(super) fn render(app: &mut App, history: Vec<(u64, ReplayEvent)>) {
+    // A snapshot is an authoritative replacement, never a delta on top of
+    // previously displayed or restored session totals.
+    app.reset_session_usage();
     let mut remote = ReplayRemoteState::default();
     let mut turn = 0;
     let mut apply = |app: &mut App, event: ReplayEvent| {
@@ -62,7 +72,12 @@ pub(super) fn render(app: &mut App, history: Vec<(u64, ReplayEvent)>) {
         app.status = ProcessingStatus::Idle;
         return;
     };
-    apply(app, ReplayEvent::StartProcessing);
+    apply(
+        app,
+        ReplayEvent::StartProcessing {
+            usage_unavailable: false,
+        },
+    );
     if let Some(start) = app.replay_facts().and_then(|f| f.turn_started_at) {
         let age = (chrono::Utc::now().timestamp() as u64).saturating_sub(start);
         if let Some(at) = Instant::now().checked_sub(Duration::from_secs(age)) {
@@ -128,18 +143,10 @@ pub(super) fn render(app: &mut App, history: Vec<(u64, ReplayEvent)>) {
         };
         apply(app, ReplayEvent::Server(event));
     }
-    if progress.input_tokens.is_some() || progress.output_tokens.is_some() {
-        apply(
-            app,
-            ReplayEvent::Server(E::TokenUsage {
-                input: progress.input_tokens.unwrap_or(0),
-                output: progress.output_tokens.unwrap_or(0),
-                cache_read_input: None,
-                cache_creation_input: None,
-                effective_budget: None,
-            }),
-        );
-    }
+    // The gateway may be showing byte-derived output for a different tool
+    // round. Render it without creating a usage report or a synthetic zero.
+    app.streaming.response_output.replay_preview =
+        Some((progress.input_tokens, progress.output_tokens));
 }
 
 /// Consume only complete atomic replacements. Rebuild from the authoritative

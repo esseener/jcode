@@ -323,9 +323,11 @@ async fn ssh_free_client_exchanges_grant_and_runs_turn() {
         "http://127.0.0.1:8787".to_string(),
         signer,
         GatewayHandlers {
+            mobile_models: None,
             turn_admission: None,
             turn_executor: Some(exec),
             worker_attach: None,
+            mobile_device: None,
             account_verifier: Some(verifier),
             reload_handler: None,
             admin_token: None,

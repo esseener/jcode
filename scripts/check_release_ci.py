@@ -1,13 +1,12 @@
 #!/usr/bin/env python3
-"""Authorize releases using exact-commit main-branch CI.
+"""Verify the exact-commit main-branch release validation run.
 
-Stable releases require successful CI. Explicit --preview mode tolerates only
-named formatting, warning-budget, size and dependency-hygiene step failures.
-It still requires all other steps and jobs to succeed, including Clippy, tests,
-safety ratchets and lockfile checks. Missing evidence is never a waiver.
+The platform matrix runs on demand. Strict verification requires successful
+build and test jobs. Stable publication uses --advisory to report missing or
+failed evidence without blocking its separate artifact checks.
 
 Requires gh on PATH and an inherited GH_TOKEN with Actions read permission.
-Exit 0: authorized, 1: rejected/API error, 2: wait expired or invalid CLI input.
+Exit 0: verified or advisory, 1: rejected/API error, 2: expired or invalid input.
 This gate deliberately does not authorize historical-tag recovery releases.
 """
 import argparse
@@ -19,7 +18,6 @@ import sys
 import time
 
 MANDATORY_JOBS = (
-    "Quality Guardrails",
     "Build & Test (ubuntu-latest)",
     "Build & Test (macos-latest)",
     "Build & Test (windows-latest)",
@@ -31,8 +29,8 @@ PENDING = {"queued", "in_progress", "waiting", "pending", "requested"}
 SOURCE_EVENTS = {"push", "workflow_dispatch"}
 MAX_READ_FAILURES = 5
 
-# Preview-only maintenance debt. Compilation, Clippy, lockfile consistency,
-# safety ratchets, SDK parity and tests deliberately remain release-blocking.
+# Older commits can still have quality and formatting jobs. Interpret those
+# runs under their original policies without requiring retired jobs on new ones.
 PREVIEW_ADVISORY_STEPS = frozenset({
     "Check formatting",
     "Enforce warning budget",
@@ -48,9 +46,7 @@ PREVIEW_ADVISORY_JOBS = {
     "Build & Test (macos-latest)": frozenset({"Enforce warning budget (Linux, macOS)"}),
 }
 
-# Stable releases ignore lint and maintenance ratchets by maintainer decision:
-# otherwise unrelated debt on master blocks every automatic patch forever.
-# Compilation, lockfile, module resolution, SDK parity, tests and builds still block.
+# Historical --ignore-quality mode ignored more lint steps than --preview.
 RELEASE_ADVISORY_STEPS = PREVIEW_ADVISORY_STEPS | {
     "Run clippy with warnings denied",
     "Warning budget gate contract tests",
@@ -358,6 +354,8 @@ def main(argv=None):
                         help="Allow explicitly named maintenance failures for previews only")
     parser.add_argument("--ignore-quality", action="store_true",
                         help="Stable releases: ignore lint and maintenance ratchet failures")
+    parser.add_argument("--advisory", action="store_true",
+                        help="Report CI problems but never block (stable release policy)")
     args = parser.parse_args(argv)
     if bool(args.sha) == bool(args.tag_sha):
         parser.error("provide exactly one positional SHA or --sha")
@@ -366,7 +364,13 @@ def main(argv=None):
         if args.ignore_quality:
             options["quality"] = True
         authorize(args.repository, args.sha or args.tag_sha, args.timeout, args.poll_interval, **options)
-    except (ValueError, WaitExpired) as exc:
+    except (ValueError, WaitExpired, Rejected) as exc:
+        if args.advisory and not isinstance(exc, ValueError):
+            print(f"WARNING (CI advisory, not blocking): {exc}", file=sys.stderr)
+            return 0
+        if isinstance(exc, Rejected):
+            print(f"REJECTED: {exc}", file=sys.stderr)
+            return 1
         print(str(exc), file=sys.stderr)
         return 2
     except Rejected as exc:

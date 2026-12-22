@@ -16,7 +16,11 @@ const RECEIPT_TTL_SECS: u64 = 120;
 pub(super) struct Headers {
     pub enabled: bool,
     pub resume: Option<String>,
+    /// A scoped route must never be treated as an unrestricted submission.
+    pub requires_tool_scope: bool,
     pub grant_expires: u64,
+    /// Optional desktop continuity fence for a fresh turn, not a resume.
+    pub expected_revision: Option<String>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -47,6 +51,7 @@ impl Pending {
         let mut submitted: TurnRequest = serde_json::from_slice(body)?;
         if let (Some(saved), Some(incoming)) = (&self.request.context, &mut submitted.context) {
             incoming.feedback_enabled &= saved.feedback_enabled;
+            incoming.supports_inline_html &= saved.supports_inline_html;
             incoming.retry_recoverable_rate_limits &= saved.retry_recoverable_rate_limits;
         }
         Ok(self.request.provider == submitted.provider
@@ -96,7 +101,7 @@ impl Lease {
     pub async fn admit(
         &self,
         turn: &str,
-        resume: Option<(&str, &[u8])>,
+        resume: Option<(&str, &[u8], Option<&ToolScope>)>,
     ) -> Result<Option<Pending>> {
         let Some(raw) = self.store.read_optional(&self.path)? else {
             ensure!(resume.is_none(), "no pending handoff");
@@ -110,12 +115,14 @@ impl Lease {
             &pending.session,
         );
         let expired = pending.expires < now_unix_s();
-        let receipt = resume.map(|(token, _)| ct_eq(pending.token.as_bytes(), token.as_bytes()));
+        let receipt = resume.map(|(token, ..)| ct_eq(pending.token.as_bytes(), token.as_bytes()));
         let matches = match resume {
-            Some((_, body))
+            Some((_, body, scope))
                 if owned && !expired && receipt == Some(true) && pending.turn == turn =>
             {
-                pending.matches_request(body)?
+                // A byte digest alone doesn't prove the draining executor
+                // understood and persisted the restriction in those bytes.
+                pending.request.tool_scope() == scope && pending.matches_request(body)?
             }
             _ => false,
         };

@@ -4,6 +4,7 @@ pub mod anthropic;
 pub mod attempt_tracker;
 pub mod auth_mode;
 pub mod catalog_refresh;
+mod execution_environment;
 pub mod failover;
 pub mod fallback_pick;
 pub mod fingerprint;
@@ -18,6 +19,7 @@ pub mod request_compression;
 pub mod retry_after;
 pub mod selection;
 pub mod service_tier;
+mod session_api_cost;
 pub mod transport;
 pub mod ws_deflate;
 
@@ -27,7 +29,9 @@ pub use account_routing::{
 };
 
 pub use jcode_message_types::ServingAuth;
+pub use jcode_message_types::cache::input_includes_cache;
 pub use jcode_usage_types::{ModelUsage, compare_model_usage};
+pub use session_api_cost::{SessionApiCost, deserialize_session_api_cost, usd_nanos};
 pub use transport::is_transient_transport_error;
 
 pub use anthropic::{
@@ -41,6 +45,11 @@ pub use auth_mode::{
     runtime_env_pinned_mode,
 };
 pub use catalog_refresh::{ModelCatalogRefreshSummary, summarize_model_catalog_refresh};
+pub use execution_environment::{
+    ExecutionEnvironment, ExecutionEnvironmentKind, ExecutionEnvironmentState,
+    MAX_EXECUTION_ENVIRONMENTS, deserialize_execution_environments,
+    sanitize_execution_environments,
+};
 pub use failover::{
     AutomaticFailoverEligibility, FailoverDecision, ProviderFailoverPrompt,
     classify_failover_error_message, is_definitive_usage_exhaustion, parse_failover_prompt_message,
@@ -108,10 +117,19 @@ pub trait Provider: Send + Sync {
     }
 
     /// Whether streamed reasoning and tool events only mirror a remote agent
-    /// loop for display. The remote side keeps the authoritative transcript,
-    /// so Jcode must render them but persist only the final assistant text.
+    /// loop. The remote side executes the calls, the client mirrors receipts.
     fn relays_remote_agent_activity(&self) -> bool {
         false
+    }
+
+    /// Consume images already returned by the submitting device for this
+    /// completed remote call. A text receipt alone never authorizes a file read.
+    fn take_relayed_tool_images(
+        &self,
+        _call: &jcode_message_types::ToolCall,
+        _receipt: &str,
+    ) -> Vec<jcode_tool_types::ToolImage> {
+        Vec::new()
     }
 
     /// Hand the agent's soft interrupt queue to a provider that owns the
@@ -217,6 +235,18 @@ pub trait Provider: Send + Sync {
         None
     }
 
+    /// Display-only workspaces in gateway order. Return None for a stale
+    /// session binding or legacy gateway, and an empty list for none used.
+    fn execution_environments(&self, _session_id: &str) -> Option<Vec<ExecutionEnvironment>> {
+        None
+    }
+
+    /// Display-only session subtotal from a remote agent loop. Never settle it
+    /// as a per-response receipt or expose a previous session's observation.
+    fn session_api_cost(&self, _session_id: &str) -> Option<SessionApiCost> {
+        None
+    }
+
     /// Human-readable description of the auth method the active provider will
     /// actually use for the next request (e.g. "OAuth" or "API key"), or `None`
     /// when there is no meaningful OAuth-vs-API-key distinction. UI surfaces use
@@ -281,6 +311,13 @@ pub trait Provider: Send + Sync {
 
     /// The explicitly bound OAuth account, independent of the global active login.
     fn oauth_account_label(&self) -> Option<String> {
+        None
+    }
+
+    /// Identify the saved credential an unbound subscription request would
+    /// use, without refreshing it. Unknown and external tokens are not pins.
+    /// This may read local credentials and must not be called for rendering.
+    fn implicit_oauth_account_label(&self) -> Option<String> {
         None
     }
 
@@ -700,12 +737,24 @@ pub async fn collect_simple_completion<P: Provider + ?Sized>(
     let response = provider.complete(&messages, &[], system, None).await?;
     let mut result = String::new();
     let mut usage = SimpleCompletionUsage {
+        request_provider: Some(provider_name.clone()),
         requested_model: Some(model.clone()),
         ..Default::default()
     };
     tokio::pin!(response);
 
-    while let Some(event) = response.next().await {
+    let mut refusal = None;
+    let failure = loop {
+        let Some(event) = response.next().await else {
+            match refusal {
+                Some(reason) => {
+                    break anyhow::anyhow!(
+                        "simple completion stopped by provider guardrail (stop_reason={reason})"
+                    );
+                }
+                None => return Ok((result, usage)),
+            }
+        };
         match event {
             Ok(StreamEvent::TextDelta(text)) => result.push_str(&text),
             Ok(StreamEvent::TextSuffixReplace { old_text, new_text }) => {
@@ -717,7 +766,7 @@ pub async fn collect_simple_completion<P: Provider + ?Sized>(
                 cache_read_input_tokens,
                 cache_creation_input_tokens,
             }) => {
-                usage.observe(
+                usage.observe_cumulative(
                     input_tokens,
                     output_tokens,
                     cache_read_input_tokens,
@@ -731,52 +780,25 @@ pub async fn collect_simple_completion<P: Provider + ?Sized>(
             }
             Ok(StreamEvent::RetryRollback { .. }) => {
                 result.clear();
-                usage = SimpleCompletionUsage {
-                    requested_model: Some(model.clone()),
-                    ..Default::default()
-                };
+                refusal = None;
+                usage.rollback_attempt();
             }
-            Ok(StreamEvent::UpstreamProvider { .. }) => {}
+            Ok(StreamEvent::InputIncludesCache(inclusive)) => {
+                usage.input_includes_cache.get_or_insert(inclusive);
+            }
             Ok(StreamEvent::MessageEnd { stop_reason })
                 if is_guardrail_stop_reason(stop_reason.as_deref()) =>
             {
-                // A refusal or content-filter stop is not a usable answer. Callers
-                // such as compaction would otherwise persist the refusal text as
-                // if it were real output (issue #2089).
-                return Err(SimpleCompletionError {
-                    usage,
-                    provider: provider_name,
-                    model,
-                    source: anyhow::anyhow!(
-                        "simple completion stopped by provider guardrail (stop_reason={})",
-                        stop_reason.as_deref().unwrap_or("")
-                    ),
-                }
-                .into());
+                // Anthropic can report usage *after* MessageEnd. Drain the
+                // trailer without accepting refusal text as a summary (#2089).
+                refusal = stop_reason;
             }
-            Ok(StreamEvent::Error { message, .. }) => {
-                return Err(SimpleCompletionError {
-                    usage,
-                    provider: provider_name,
-                    model,
-                    source: anyhow::anyhow!(message),
-                }
-                .into());
-            }
+            Ok(StreamEvent::Error { message, .. }) => break anyhow::anyhow!(message),
             Ok(_) => {}
-            Err(source) => {
-                return Err(SimpleCompletionError {
-                    usage,
-                    provider: provider_name,
-                    model,
-                    source,
-                }
-                .into());
-            }
+            Err(source) => break source,
         }
-    }
-
-    Ok((result, usage))
+    };
+    Err(SimpleCompletionError::new(failure, usage, provider_name, model).into())
 }
 
 /// True when a provider stop reason is a model-side refusal, safety, or

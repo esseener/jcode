@@ -4,20 +4,18 @@
 //! The daemon reports the sessions it currently holds to
 //! `/mobile/commands/claim-local` every few seconds. That report is what makes
 //! a synced session "live" in the iOS app, and its response carries at most
-//! one queued `message` command for one of those sessions. The message is
-//! handed to the running session exactly like a prompt typed in its window,
-//! and the resulting transcript reaches the phone through mobile sync.
+//! one command for one of those sessions. Messages enter the running session
+//! like a prompt typed in its window. Opt-in session actions create a separate
+//! idle session, never a prompt. Transcripts reach the phone via mobile sync.
 //!
 //! Nothing here runs unless the user enabled mobile sync on this computer,
 //! and `jcode mobile messages off` turns delivery off again.
 
-use super::{
-    ClaimResponse, LiveAccountUsage, LiveSessionContext, MobileCommand, POLL_INTERVAL, events,
-};
+use super::{LiveAccountUsage, LiveSessionContext, MobileCommand, POLL_INTERVAL, events};
 use crate::mobile_sync;
 use anyhow::Result;
 use serde::ser::SerializeSeq;
-use serde::{Serialize, Serializer};
+use serde::{Deserialize, Serialize, Serializer};
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
@@ -36,8 +34,29 @@ pub struct LiveSession {
 
 type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
+/// The phone selects an operation, never a directory, command or prompt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LocalSessionAction {
+    Repo,
+    Home,
+    Fork,
+}
+
+pub trait LocalSessionActions: Send + Sync {
+    /// Return the independent live session ID, not the source ID.
+    fn create<'a>(
+        &'a self,
+        source: &'a str,
+        action: LocalSessionAction,
+    ) -> BoxFuture<'a, Result<String>>;
+}
+
 /// The running daemon's sessions, as seen by the phone.
 pub trait LocalSessionHost: Send + Sync + 'static {
+    /// Only advertise actions when the host can actually perform them.
+    fn session_actions(&self) -> Option<&dyn LocalSessionActions> {
+        None
+    }
     /// Sessions that can take a message right now.
     fn live_sessions(&self) -> BoxFuture<'_, Vec<LiveSession>>;
     /// Optional display context, only for the sessions that made the report.
@@ -55,6 +74,17 @@ pub trait LocalSessionHost: Send + Sync + 'static {
     /// Hand `text` to a live session as a user message. Returns once the
     /// message was accepted (turn started or queued), not when the turn ends.
     fn deliver<'a>(&'a self, session_id: &'a str, text: &'a str) -> BoxFuture<'a, Result<()>>;
+    /// A renderer belongs to this prompt, not the live session. Existing hosts
+    /// continue to receive their ordinary text or media delivery by default.
+    fn deliver_prompt<'a>(
+        &'a self,
+        session_id: &'a str,
+        text: &'a str,
+        images: Vec<(String, String)>,
+        _inline_html: bool,
+    ) -> BoxFuture<'a, Result<()>> {
+        self.deliver_images(session_id, text, images)
+    }
     /// Deliver validated SDK media tuples without silently discarding attachments.
     fn deliver_images<'a>(
         &'a self,
@@ -111,6 +141,8 @@ struct ClaimLocalRequest<'a> {
     machine: &'a str,
     sessions: ClaimLocalSessions<'a>,
     supports_images: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    supports_session_actions: bool,
 }
 
 struct ClaimLocalSessions<'a> {
@@ -140,6 +172,13 @@ impl Serialize for ClaimLocalSessions<'_> {
     }
 }
 
+// Keep the command id available for a failed receipt even for a malformed
+// payload. Message commands retain their existing, extensible wire schema.
+#[derive(Deserialize)]
+struct LocalClaim {
+    command: Option<serde_json::Value>,
+}
+
 async fn claim_local(
     client: &reqwest::Client,
     base: &str,
@@ -147,12 +186,14 @@ async fn claim_local(
     machine: &str,
     sessions: &[LiveSession],
     contexts: &HashMap<String, LiveSessionContext>,
-) -> Result<Option<MobileCommand>> {
+    supports_session_actions: bool,
+) -> Result<Option<serde_json::Value>> {
     let request = {
         let body = ClaimLocalRequest {
             machine,
             sessions: ClaimLocalSessions { sessions, contexts },
             supports_images: true,
+            supports_session_actions,
         };
         client
             .post(format!("{base}/mobile/commands/claim-local"))
@@ -164,11 +205,47 @@ async fn claim_local(
     if !response.status().is_success() {
         anyhow::bail!("claim-local returned {}", response.status());
     }
-    Ok(response.json::<ClaimResponse>().await?.command)
+    Ok(response.json::<LocalClaim>().await?.command)
 }
 
-/// Report live sessions and deliver at most one message. Returns whether a
-/// message was claimed.
+fn action_kind(command: &serde_json::Value) -> Result<LocalSessionAction> {
+    let action = match command["kind"].as_str() {
+        Some("local_repo") => LocalSessionAction::Repo,
+        Some("local_home") => LocalSessionAction::Home,
+        Some("local_fork") => LocalSessionAction::Fork,
+        _ => anyhow::bail!("unsupported local session action"),
+    };
+    // Only queue metadata is permitted alongside an empty payload. Reject
+    // even whitespace, a path, or an unrecognized argument rather than
+    // silently treating a malformed request as a successful action.
+    const FIELDS: &[&str] = &[
+        "command_id",
+        "kind",
+        "session_id",
+        "text",
+        "images",
+        "target",
+        "status",
+        "result_session_id",
+        "error",
+        "created_at",
+        "claimed_at",
+        "finished_at",
+    ];
+    anyhow::ensure!(
+        command["text"] == ""
+            && command["images"].as_array().is_some_and(Vec::is_empty)
+            && command.get("target").is_none_or(|target| target == "local")
+            && command
+                .as_object()
+                .is_some_and(|fields| fields.keys().all(|key| FIELDS.contains(&key.as_str()))),
+        "invalid local session action payload"
+    );
+    Ok(action)
+}
+
+/// Report live sessions and deliver at most one command. Returns whether a
+/// command was claimed.
 pub async fn run_local_once(
     client: &reqwest::Client,
     base: &str,
@@ -190,33 +267,78 @@ pub async fn run_local_once(
             break;
         }
     }
-    let Some(command) = claim_local(client, base, key, machine, &sessions, &contexts).await? else {
+    let actions = host.session_actions();
+    let Some(command) = claim_local(
+        client,
+        base,
+        key,
+        machine,
+        &sessions,
+        &contexts,
+        actions.is_some(),
+    )
+    .await?
+    else {
         return Ok(false);
     };
+    let command_id = command["command_id"]
+        .as_str()
+        .filter(|id| mobile_sync::valid_session_id(id) && !matches!(*id, "." | ".."))
+        .ok_or_else(|| anyhow::anyhow!("invalid local command id"))?
+        .to_owned();
     let outcome: Result<String> = async {
-        if command.kind != "message" {
-            anyhow::bail!("this computer only accepts messages for running sessions");
-        }
-        let session_id = command
-            .session_id
-            .as_deref()
-            .filter(|id| sessions.iter().any(|session| session.session_id == *id))
+        let action = if command["kind"] == "message" {
+            None
+        } else {
+            let actions = actions.ok_or_else(|| {
+                anyhow::anyhow!("this computer only accepts messages for running sessions")
+            })?;
+            Some((actions, action_kind(&command)?))
+        };
+        let session_id = sessions
+            .iter()
+            .find(|session| command["session_id"] == session.session_id)
+            .map(|session| session.session_id.as_str())
             .ok_or_else(|| anyhow::anyhow!("that session is not running on this computer"))?;
+        if let Some((actions, action)) = action {
+            let id = actions.create(session_id, action).await?;
+            anyhow::ensure!(
+                mobile_sync::valid_session_id(&id) && !sessions.iter().any(|s| s.session_id == id),
+                "this computer did not create a new session"
+            );
+            return Ok(id);
+        }
+        let command: MobileCommand = serde_json::from_value(command)
+            .map_err(|_| anyhow::anyhow!("invalid message payload"))?;
         let images = command.validated_images()?;
         if command.text.trim().is_empty() && images.is_empty() {
             anyhow::bail!("empty message");
         }
-        host.deliver_images(session_id, &command.text, images)
-            .await?;
+        host.deliver_prompt(
+            session_id,
+            &command.text,
+            images,
+            command.supports_inline_html,
+        )
+        .await?;
         Ok(session_id.to_string())
     }
     .await;
     if let Err(error) = &outcome {
         // The error text is ours, never the message content.
-        crate::logging::warn(&format!("phone message was not delivered: {error:#}"));
+        crate::logging::warn(&format!("phone command was not delivered: {error:#}"));
     }
-    super::complete(client, base, key, &command.command_id, &outcome).await?;
+    super::complete(client, base, key, &command_id, &outcome).await?;
     Ok(true)
+}
+
+async fn wait_for_claim(wakeups: &mut events::Wakeups, delay: Duration) {
+    // claim-local only updates existing rows. A freshly created child's first
+    // heartbeat can beat its upload. Recheck on ACK, never during backoff.
+    tokio::select! {
+        _ = wakeups.wait(delay) => {}
+        _ = mobile_sync::LOCAL_PHONE_SESSION_UPLOADED.notified(), if delay == POLL_INTERVAL => {}
+    }
 }
 
 /// Background loop for the daemon on the user's own computer.
@@ -249,7 +371,7 @@ pub fn spawn_local_runner(host: Arc<dyn LocalSessionHost>) {
                     Duration::from_secs(20)
                 }
             };
-            wakeups.get_or_insert_with(events::spawn).wait(delay).await;
+            wait_for_claim(wakeups.get_or_insert_with(events::spawn), delay).await;
         }
     });
 }

@@ -1817,6 +1817,7 @@ checksum = "829d955a0bb380ef178a640b91779e3987da38c9aea133b20614cfed8cdea9c6"
 dependencies = [
  "bitflags 2.10.0",
  "crossterm_winapi",
+ "futures-core",
  "mio",
  "parking_lot",
  "rustix 0.38.44",
@@ -3681,7 +3682,7 @@ checksum = "92ecc6618181def0457392ccd0ee51198e065e016d1d527a7ac1b6dc7c1f09d2"
 
 [[package]]
 name = "jcode"
-version = "1.11.0"
+version = "1.11.8"
 dependencies = [
  "anyhow",
  "async-stream",
@@ -3808,9 +3809,11 @@ dependencies = [
  "jcode-tool-types",
  "jcode-update-core",
  "libc",
+ "rand 0.10.1",
  "rand 0.9.3",
  "regex",
  "reqwest 0.12.28",
+ "russh",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -4551,6 +4554,7 @@ dependencies = [
  "jcode-logging",
  "jcode-message-types",
  "jcode-provider-core",
+ "pulldown-cmark",
  "reqwest 0.12.28",
  "serde",
  "serde_json",
@@ -4654,6 +4658,7 @@ dependencies = [
  "jcode-applet-types",
  "jcode-env",
  "jcode-harness-api",
+ "jcode-harness-api-server",
  "jcode-logging",
  "jcode-provider-metadata",
  "jcode-sys",
@@ -4669,6 +4674,7 @@ dependencies = [
  "socket2",
  "tempfile",
  "tokio",
+ "tokio-util",
  "ureq",
  "url",
  "uuid",
@@ -4691,10 +4697,13 @@ name = "jcode-serverless"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "chrono",
  "hex",
  "jcode-build-meta",
  "jcode-env",
+ "jcode-harness-api",
+ "jcode-message-types",
  "jcode-protocol",
  "jcode-provider-core",
  "jcode-provider-metadata",
@@ -4719,6 +4728,7 @@ dependencies = [
  "anyhow",
  "chrono",
  "crossterm 0.28.1",
+ "futures-core",
  "jcode-env",
  "jcode-provider-metadata",
  "jcode-serverless",
@@ -4726,6 +4736,7 @@ dependencies = [
  "semver",
  "serde_json",
  "unicode-width 0.2.0",
+ "ureq",
 ]
 
 [[package]]
@@ -10037,6 +10048,7 @@ dependencies = [
  "percent-encoding",
  "rustls",
  "rustls-pki-types",
+ "rustls-platform-verifier",
  "serde",
  "serde_json",
  "ureq-proto",

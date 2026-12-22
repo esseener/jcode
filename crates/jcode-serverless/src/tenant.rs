@@ -233,12 +233,34 @@ impl TenantStore {
 /// Per-request / per-session capability passed through the runtime.
 #[derive(Debug, Clone)]
 pub struct TenantContext {
+    pub(crate) sandbox: Option<crate::gateway::MobileWorkspace>,
     store: TenantStore,
     transport: CredentialTransport,
     vault_routes: crate::gateway::LiveVaultRoutes,
 }
 
 impl TenantContext {
+    /// Account-bound workspace for a direct phone or opted-in native turn.
+    /// A retained context does not keep the request's authority alive.
+    pub fn sandbox_workspace(&self, session: &str) -> Option<&crate::gateway::MobileWorkspace> {
+        self.sandbox
+            .as_ref()
+            .filter(|w| w.owns(self.tenant_id(), session))
+    }
+
+    /// Only direct phone turns need mobile history, prompts and worker scope.
+    pub fn mobile_workspace(&self, session: &str) -> Option<&crate::gateway::MobileWorkspace> {
+        self.sandbox_workspace(session).filter(|w| w.is_mobile())
+    }
+
+    /// A directly hosted phone turn cannot inherit a client worker with the
+    /// same public session ID. This also scopes its background jobs and swarm.
+    pub fn execution_scope(&self, session: &str) -> String {
+        self.mobile_workspace(session)
+            .map(|w| w.session().to_owned())
+            .unwrap_or_else(|| self.tenant_id().session_key(session))
+    }
+
     pub fn tenant_id(&self) -> &TenantId {
         self.store.tenant_id()
     }
@@ -266,6 +288,7 @@ impl TenantContext {
 
     pub fn local(jcode_home: PathBuf) -> Self {
         Self {
+            sandbox: None,
             store: TenantStore::local(jcode_home),
             transport: CredentialTransport::Direct,
             vault_routes: Default::default(),
@@ -292,6 +315,7 @@ impl TenantContext {
         anyhow::ensure!(!tenant_id.is_local(), "expected hosted tenant");
         let store = TenantStore::for_tenant(base_dir, tenant_id)?;
         Ok(Self {
+            sandbox: None,
             vault_routes: crate::gateway::LiveVaultRoutes::hosted(&store),
             store,
             transport: CredentialTransport::AuthProxy {

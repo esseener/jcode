@@ -1,6 +1,9 @@
 //! Owns a reverse execution connection for exactly one application session/workspace.
-use crate::tool::remote_exec::{WorkerLifecycle, connect_worker_to_gateway_controlled};
+use crate::tool::remote_exec::{
+    ReceiptImages, WorkerLifecycle, connect_worker_to_gateway_controlled,
+};
 use anyhow::{Context, Result};
+use jcode_provider_core::{ExecutionEnvironment, ExecutionEnvironmentState, SessionApiCost};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use tokio_util::sync::CancellationToken;
@@ -13,9 +16,16 @@ const MAX_DRAINING_WORKERS: usize = 32;
 struct Worker {
     task: AbortOnDropHandle<Result<()>>,
     retire: CancellationToken,
-    // Progress polling may have overtaken a buffered SSE update. Keep the
-    // sequence and display name tied to this attachment, never a fork or reload.
+    images: Arc<ReceiptImages>,
+    // Polls can overtake buffered SSE. This legacy machine hint describes
+    // only the attached, live worker, unlike the hosted turn's history.
     machine: Option<(u64, String)>,
+}
+
+impl Worker {
+    fn accepting(&self) -> bool {
+        !self.retire.is_cancelled() && !self.task.is_finished()
+    }
 }
 
 enum Attach<'a> {
@@ -30,6 +40,13 @@ struct State {
     worker: Option<Worker>,
     draining: Vec<AbortOnDropHandle<Result<()>>>,
     generation: u64,
+    display_epoch: u64,
+    // Hosted sandbox turns can proceed without this computer's reverse worker.
+    // Keep their history until the next turn, auth change or workspace rebind.
+    environments: Option<(u64, Vec<ExecutionEnvironment>)>,
+    // The amount is session-scoped. Only its progress sequence is per leg.
+    session_api_cost: Option<SessionApiCost>,
+    cost_seq: Option<u64>,
     attachment: Option<(String, String)>,
 }
 
@@ -38,6 +55,17 @@ impl State {
         self.worker = None;
         self.draining.clear();
         self.attachment = None;
+        self.environments = None;
+        self.session_api_cost = None;
+        self.cost_seq = None;
+    }
+
+    fn clear_display(&mut self) {
+        self.environments = None;
+        self.cost_seq = None;
+        if let Some(worker) = &mut self.worker {
+            worker.machine = None;
+        }
     }
 }
 
@@ -45,6 +73,91 @@ pub(super) struct ExecutionWorker {
     pub(super) client_env: uuid::Uuid,
     state: Mutex<State>,
     startup: tokio::sync::Mutex<()>,
+}
+
+/// Owned by the progress forwarder, not the longer-lived reverse socket.
+/// A cancelled/retiring call must not mark the next call idle or write its data.
+pub(super) struct TurnObservation {
+    execution: Arc<ExecutionWorker>,
+    generation: u64,
+    epoch: u64,
+}
+
+impl TurnObservation {
+    fn update(&self, edit: impl FnOnce(&mut State)) {
+        let mut state = self
+            .execution
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if state.generation == self.generation && state.display_epoch == self.epoch {
+            edit(&mut state);
+        }
+    }
+
+    pub(super) fn progress(&self, progress: &super::Progress) {
+        use super::Progress;
+        let frame = match progress {
+            Progress::Handoff => {
+                self.update(State::clear_display);
+                return;
+            }
+            Progress::Snapshot(frame) | Progress::Delta { frame, .. } => frame,
+            Progress::Connection(..) => return,
+        };
+        if frame.execution_machine.is_none()
+            && frame.execution_environments.is_none()
+            && frame.session_api_cost.is_none()
+        {
+            return;
+        }
+        // Clear and replacement are ordered per field, not per frame. A sparse
+        // machine-only update must never consume a history update's sequence.
+        self.update(|state| {
+            if let Some(name) = &frame.execution_machine
+                && let Some(worker) = state.worker.as_mut()
+                && worker
+                    .machine
+                    .as_ref()
+                    .is_none_or(|(prior, _)| *prior < frame.seq)
+            {
+                worker.machine = Some((frame.seq, name.clone()));
+            }
+            if let Some(rows) = &frame.execution_environments
+                && state
+                    .environments
+                    .as_ref()
+                    .is_none_or(|(prior, _)| *prior < frame.seq)
+            {
+                state.environments = Some((frame.seq, rows.clone()));
+            }
+            if let Some(cost) = frame.session_api_cost
+                && state.cost_seq.is_none_or(|prior| prior < frame.seq)
+            {
+                state.session_api_cost = Some(cost);
+                state.cost_seq = Some(frame.seq);
+            }
+        });
+    }
+
+    // The receiver is drained before this authoritative terminal snapshot.
+    pub(super) fn finish(&self, cost: Option<SessionApiCost>) {
+        self.update(|state| state.session_api_cost = cost);
+    }
+}
+
+impl Drop for TurnObservation {
+    fn drop(&mut self) {
+        self.update(|state| {
+            if let Some((_, rows)) = &mut state.environments {
+                for row in rows {
+                    if row.state == ExecutionEnvironmentState::Busy {
+                        row.state = ExecutionEnvironmentState::Idle;
+                    }
+                }
+            }
+        });
+    }
 }
 
 impl ExecutionWorker {
@@ -57,6 +170,10 @@ impl ExecutionWorker {
                 worker: None,
                 draining: Vec::new(),
                 generation: 0,
+                display_epoch: 0,
+                environments: None,
+                session_api_cost: None,
+                cost_seq: None,
                 attachment: None,
             }),
             startup: tokio::sync::Mutex::new(()),
@@ -70,6 +187,7 @@ impl ExecutionWorker {
             .generation
     }
 
+    #[cfg(test)]
     pub(super) fn session_binding(&self) -> (String, u64) {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         (state.session_id.clone(), state.generation)
@@ -79,40 +197,50 @@ impl ExecutionWorker {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let worker = state.worker.as_ref()?;
         let (_, name) = worker.machine.as_ref()?;
-        (!worker.task.is_finished() && !name.is_empty()).then(|| name.clone())
+        (worker.accepting() && !name.is_empty()).then(|| name.clone())
     }
 
-    pub(super) fn observe_execution(&self, generation: u64, progress: &super::Progress) {
-        use super::Progress;
-        let update = match progress {
-            Progress::Handoff => None,
-            Progress::Snapshot(frame) | Progress::Delta { frame, .. } => {
-                let Some(name) = frame.execution_machine.as_ref() else {
-                    return;
-                };
-                Some((frame.seq, name))
-            }
-            Progress::Connection(..) => return,
-        };
+    pub(super) fn environments(&self, session_id: &str) -> Option<Vec<ExecutionEnvironment>> {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let (_, rows) = state.environments.as_ref()?;
+        (state.session_id == session_id).then(|| rows.clone())
+    }
+
+    pub(super) fn session_api_cost(&self, session_id: &str) -> Option<SessionApiCost> {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        (state.session_id == session_id).then_some(state.session_api_cost?)
+    }
+
+    pub(super) fn take_images(
+        &self,
+        call: &crate::message::ToolCall,
+        receipt: &str,
+    ) -> Vec<crate::tool::ToolImage> {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state
+            .worker
+            .as_ref()
+            .map_or_else(Vec::new, |w| w.images.take(call, receipt))
+    }
+
+    pub(super) fn observe_turn(self: &Arc<Self>) -> (String, u64, TurnObservation) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if state.generation != generation {
-            return;
-        }
-        let Some(worker) = state.worker.as_mut() else {
-            return;
+        state.display_epoch = state.display_epoch.wrapping_add(1);
+        state.environments = None;
+        state.cost_seq = None;
+        let observation = TurnObservation {
+            execution: self.clone(),
+            generation: state.generation,
+            epoch: state.display_epoch,
         };
-        match update {
-            None => worker.machine = None,
-            Some((seq, name))
-                if worker
-                    .machine
-                    .as_ref()
-                    .is_none_or(|(prior, _)| *prior < seq) =>
-            {
-                worker.machine = Some((seq, name.clone()));
-            }
-            _ => {}
-        }
+        (state.session_id.clone(), state.generation, observation)
+    }
+
+    pub(super) fn clear_display(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.display_epoch = state.display_epoch.wrapping_add(1);
+        state.clear_display();
+        state.session_api_cost = None;
     }
 
     pub(super) fn fork(&self) -> Arc<Self> {
@@ -213,9 +341,9 @@ impl ExecutionWorker {
             if !same_attachment {
                 // A renewed grant or endpoint revokes every prior generation.
                 state.abort_workers();
-            } else if !new_turn && state.worker.is_some() {
+            } else if !new_turn && state.worker.as_ref().is_some_and(Worker::accepting) {
                 return Ok(state.session_id.clone());
-            } else if new_turn {
+            } else {
                 anyhow::ensure!(
                     state.worker.is_none() || state.draining.len() < MAX_DRAINING_WORKERS,
                     "too many execution workers still returning results before turn submission"
@@ -241,9 +369,11 @@ impl ExecutionWorker {
         let dir = working_dir.clone();
         let client_env = self.client_env;
         let retire = CancellationToken::new();
+        let images = Arc::new(ReceiptImages::default());
         let lifecycle = WorkerLifecycle {
             ready: Some(ready_tx),
             retire: retire.clone(),
+            images: Some(images.clone()),
         };
         let mut task = AbortOnDropHandle::new(tokio::spawn(async move {
             connect_worker_to_gateway_controlled(
@@ -275,19 +405,24 @@ impl ExecutionWorker {
         {
             anyhow::bail!("session or workspace changed during execution worker attachment");
         }
-        if task.is_finished() {
+        // EOF may race the ready signal. Keep ownership of a flushing task so
+        // its receipts survive, but never report that socket ready for reuse.
+        let worker = Worker {
+            task,
+            retire,
+            images,
+            machine: None,
+        };
+        let accepting = worker.accepting();
+        state.worker = Some(worker);
+        state.attachment = Some(attachment);
+        if !accepting {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::NotConnected,
                 "execution worker disconnected before turn submission",
             )
             .into());
         }
-        state.worker = Some(Worker {
-            task,
-            retire,
-            machine: None,
-        });
-        state.attachment = Some(attachment);
         Ok(session_id)
     }
 }
@@ -301,17 +436,19 @@ mod tests {
     use tokio::net::{TcpListener, TcpStream};
     use tokio::time::{Duration, timeout};
 
+    fn attach_fixture(execution: &ExecutionWorker) {
+        execution.state.lock().unwrap().worker = Some(Worker {
+            task: AbortOnDropHandle::new(tokio::spawn(std::future::pending())),
+            retire: CancellationToken::new(),
+            images: Default::default(),
+            machine: None,
+        });
+    }
+
     #[tokio::test]
     async fn execution_machine_cannot_cross_handoff_or_attachment_boundaries() {
         use super::super::Progress;
         let execution = ExecutionWorker::new(PathBuf::new());
-        let attach = || {
-            execution.state.lock().unwrap().worker = Some(Worker {
-                task: AbortOnDropHandle::new(tokio::spawn(std::future::pending())),
-                retire: CancellationToken::new(),
-                machine: None,
-            });
-        };
         let frame = |seq, machine: &str| {
             Progress::Snapshot(jcode_serverless::gateway::LiveTurnProgress {
                 seq,
@@ -319,23 +456,118 @@ mod tests {
                 ..Default::default()
             })
         };
-        attach();
-        let generation = execution.generation();
-        execution.observe_execution(generation, &frame(4, "desk"));
-        execution.observe_execution(generation, &frame(3, "stale"));
+        attach_fixture(&execution);
+        let (_, _, observation) = execution.observe_turn();
+        observation.progress(&frame(4, "desk"));
+        observation.progress(&frame(3, "stale"));
         assert_eq!(execution.machine().as_deref(), Some("desk"));
-        execution.observe_execution(generation, &Progress::Handoff);
+        observation.progress(&Progress::Handoff);
         assert!(execution.machine().is_none());
-        execution.observe_execution(generation, &frame(1, "jcode-cloud"));
+        observation.progress(&frame(1, "jcode-cloud"));
         assert_eq!(execution.machine().as_deref(), Some("jcode-cloud"));
         execution.set_session_id("another-session");
-        attach();
-        execution.observe_execution(generation, &frame(5, "stale"));
-        execution.observe_execution(
-            execution.generation(),
-            &Progress::Snapshot(Default::default()),
-        );
+        attach_fixture(&execution);
+        observation.progress(&frame(5, "stale"));
+        let (_, _, next) = execution.observe_turn();
+        next.progress(&Progress::Snapshot(Default::default()));
         assert!(execution.machine().is_none());
+    }
+
+    #[tokio::test]
+    async fn session_api_cost_is_display_only_and_scoped_to_the_observed_session() {
+        use super::super::Progress;
+        use serde_json::json;
+        let execution = ExecutionWorker::new(PathBuf::new());
+        let frame = |seq: u64, nanos: &str| {
+            let progress = serde_json::from_value::<jcode_serverless::gateway::LiveTurnProgress>(
+                json!({"seq":seq, "session_api_cost":{"nanos":nanos}}),
+            )
+            .unwrap();
+            assert!(!progress.observed_work());
+            Progress::Snapshot(progress)
+        };
+        let (session, _, first) = execution.observe_turn();
+        let current = || execution.session_api_cost(&session).map(|v| v.nanos);
+        first.progress(&frame(9, "400"));
+        first.progress(&frame(9, "399"));
+        first.progress(&frame(8, "398"));
+        first.progress(&frame(10, "0401"));
+        assert_eq!(current(), Some(400));
+        assert_eq!(execution.session_api_cost("other"), None);
+        first.progress(&Progress::Handoff);
+        first.progress(&frame(1, "560"));
+        assert_eq!(current(), Some(560));
+        let (_, _, second) = execution.observe_turn();
+        first.finish(None);
+        assert_eq!(current(), Some(560));
+        second.progress(&frame(1, "600"));
+        first.progress(&frame(20, "999"));
+        assert_eq!(current(), Some(600));
+        execution.clear_display();
+        second.progress(&frame(10, "700"));
+        assert_eq!(current(), None);
+        let (_, _, third) = execution.observe_turn();
+        third.progress(&frame(1, "800"));
+        execution.set_session_id("other");
+        third.finish(Some(SessionApiCost {
+            nanos: 900,
+            partial: false,
+        }));
+        assert_eq!(execution.session_api_cost("other"), None);
+    }
+
+    #[tokio::test]
+    async fn execution_environments_cannot_cross_turn_auth_or_workspace_boundaries() {
+        use super::super::Progress;
+        use serde_json::{Value, json};
+        let execution = ExecutionWorker::new(PathBuf::new());
+        let frame = |seq: u64, rows: Value| {
+            let poll =
+                serde_json::from_value::<jcode_serverless::gateway::LiveTurnProgress>(json!({
+                    "seq":seq, "execution_environments":rows
+                }))
+                .unwrap();
+            assert!(!poll.observed_work());
+            Progress::Snapshot(poll)
+        };
+        let rows = json!([{"kind":"device","name":"desk","state":"busy"}]);
+        // The initial turn can use the hosted sandbox with no local socket.
+        let (session, _, first) = execution.observe_turn();
+        let current = || serde_json::to_value(execution.environments(&session)).unwrap();
+        first.progress(&frame(7, rows.clone()));
+        first.progress(&frame(7, json!([])));
+        first.progress(&frame(
+            8,
+            json!([{"kind":"bad","name":"/private","state":"busy"}]),
+        ));
+        assert_eq!(current(), rows);
+        first.progress(&frame(9, json!([])));
+        first.progress(&frame(8, rows.clone()));
+        assert_eq!(current(), json!([]));
+        first.progress(&Progress::Handoff);
+        assert!(current().is_null());
+        first.progress(&frame(1, rows.clone()));
+        assert_eq!(current(), rows);
+
+        // Even within the same workspace, closing or receiving a delayed poll
+        // from a superseded stream must not affect its successor.
+        let (_, _, second) = execution.observe_turn();
+        assert!(current().is_null());
+        attach_fixture(&execution);
+        second.progress(&frame(1, rows.clone()));
+        first.progress(&frame(20, json!([])));
+        drop(first);
+        assert_eq!(current(), rows);
+        execution.clear_display();
+        second.progress(&frame(2, rows.clone()));
+        assert!(current().is_null());
+
+        let (_, _, rebound) = execution.observe_turn();
+        rebound.progress(&frame(1, rows.clone()));
+        execution.set_working_dir(Path::new("other"));
+        attach_fixture(&execution);
+        rebound.progress(&frame(2, rows));
+        assert!(current().is_null());
     }
 
     async fn headers(stream: &mut BufReader<TcpStream>) -> String {
@@ -603,6 +835,13 @@ mod tests {
         grant: &str,
     ) -> BufReader<TcpStream> {
         let gateway = format!("http://{}", listener.local_addr().unwrap());
+        upgraded_socket(listener, execution.ensure_ready_for_turn(&gateway, grant)).await
+    }
+
+    async fn upgraded_socket<T>(
+        listener: &TcpListener,
+        ready: impl Future<Output = Result<T>>,
+    ) -> BufReader<TcpStream> {
         let upgrade = async {
             let (stream, _) = listener.accept().await.unwrap();
             let mut stream = BufReader::new(stream);
@@ -614,12 +853,14 @@ mod tests {
                 .unwrap();
             stream
         };
-        let (ready, socket) = tokio::join!(
-            execution.ensure_ready_for_turn(&gateway, grant),
-            timeout(Duration::from_secs(10), upgrade),
+        tokio::pin!(ready);
+        assert!(
+            futures::poll!(&mut ready).is_pending(),
+            "reused an old socket"
         );
+        let (ready, socket) = tokio::join!(ready, timeout(Duration::from_secs(10), upgrade));
         ready.unwrap();
-        socket.expect("each turn needs a new worker socket")
+        socket.expect("expected a new worker socket")
     }
 
     async fn reply(peer: &mut BufReader<TcpStream>) -> Option<serde_json::Value> {
@@ -659,6 +900,7 @@ mod tests {
         ) -> Result<EventStream> {
             use jcode_message_types::cache::{CacheObservation, WireInput};
             Ok(Box::pin(futures::stream::iter([
+                Ok(StreamEvent::MeteredCost(Some(50))),
                 Ok(StreamEvent::CacheObservation(CacheObservation::Input(
                     WireInput {
                         system: Some(1),
@@ -700,133 +942,7 @@ mod tests {
         rx
     }
 
-    #[tokio::test]
-    async fn rotation_drains_only_accepted_rpcs_and_keeps_cancels_on_the_old_socket() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let dir = tempfile::tempdir().unwrap();
-        let execution = ExecutionWorker::new(dir.path().into());
-        let mut old = turn_socket(&execution, &listener, "grant").await;
-        let mut first = pending_callback(&execution, &mut old, 1).await;
-        let cancelled = pending_callback(&execution, &mut old, 2).await;
-        let mut new = turn_socket(&execution, &listener, "grant").await;
-        // The same IDs can be active on both sockets. No late work is allowed
-        // on the old connection, even with a previously unused ID.
-        let mut current = pending_callback(&execution, &mut new, 2).await;
-        worker_write_frame(
-            &mut old,
-            serde_json::json!({
-                "type": "call", "id": 3, "name": "write", "session_id": "s",
-                "message_id": "m", "tool_call_id": "t",
-                "input": {"file_path": "late", "content": "must not run"}
-            }),
-        )
-        .await;
-        worker_write_frame(&mut old, serde_json::json!({"type":"cancel","id":2})).await;
-        let receipt = |id, content| {
-            serde_json::json!({
-                "type": "infer_receipt", "id": id, "request_id": "pending", "content": content, "is_error": false
-            })
-        };
-        worker_write_frame(&mut old, receipt(1, "original")).await;
-        let end = reply(&mut old).await.unwrap();
-        assert_eq!(end["type"], "infer_end", "{end}");
-        assert_eq!(end["id"], 1);
-        assert!(end["error"].is_null());
-        assert!(reply(&mut old).await.is_none());
-        assert_eq!(
-            first.try_recv().unwrap().result.output.as_deref(),
-            Some("original")
-        );
-        assert!(cancelled.is_closed() && cancelled.is_empty());
-        assert!(!dir.path().join("late").exists());
-        worker_write_frame(&mut new, receipt(2, "current")).await;
-        assert_eq!(reply(&mut new).await.unwrap()["type"], "infer_end");
-        assert_eq!(
-            current.try_recv().unwrap().result.output.as_deref(),
-            Some("current")
-        );
-    }
-
-    #[tokio::test]
-    async fn binding_change_or_drop_aborts_active_and_draining_sockets() {
-        for change in ["session", "workspace", "grant", "endpoint", "owner"] {
-            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let dir = tempfile::tempdir().unwrap();
-            let execution = ExecutionWorker::new(dir.path().into());
-            let mut old = turn_socket(&execution, &listener, "grant").await;
-            let mut prior = pending_callback(&execution, &mut old, 1).await;
-            let mut active = turn_socket(&execution, &listener, "grant").await;
-            let mut current = pending_callback(&execution, &mut active, 1).await;
-            assert!(!prior.is_closed());
-            match change {
-                "session" => assert!(execution.set_session_id("different")),
-                "workspace" => execution.set_working_dir(&dir.path().join("different")),
-                "grant" => drop(turn_socket(&execution, &listener, "renewed").await),
-                "endpoint" => {
-                    let other = TcpListener::bind("127.0.0.1:0").await.unwrap();
-                    drop(turn_socket(&execution, &other, "grant").await);
-                }
-                "owner" => drop(execution),
-                _ => unreachable!(),
-            }
-            assert!(reply(&mut old).await.is_none(), "{change}");
-            assert!(reply(&mut active).await.is_none(), "{change}");
-            for channel in [&mut prior, &mut current] {
-                assert!(
-                    timeout(Duration::from_secs(5), channel.recv())
-                        .await
-                        .unwrap()
-                        .is_none()
-                );
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn drain_timeout_bounds_a_stalled_callback() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let execution = ExecutionWorker::new(std::env::current_dir().unwrap());
-        let mut old = turn_socket(&execution, &listener, "grant").await;
-        let mut prior = pending_callback(&execution, &mut old, 1).await;
-        let _active = turn_socket(&execution, &listener, "grant").await;
-        let mut task = execution.state.lock().unwrap().draining.pop().unwrap();
-        tokio::time::pause();
-        assert!(timeout(Duration::from_secs(600), &mut task).await.is_err());
-        let error = timeout(Duration::from_secs(31), task)
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap_err();
-        tokio::time::resume();
-        assert!(error.to_string().contains("drain timed out"));
-        assert!(reply(&mut old).await.is_none());
-        assert!(
-            timeout(Duration::from_secs(5), prior.recv())
-                .await
-                .unwrap()
-                .is_none()
-        );
-    }
-
-    #[tokio::test]
-    async fn saturated_drain_set_rejects_turn_without_evicting_any_worker() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let gateway = format!("http://{}", listener.local_addr().unwrap());
-        let execution = ExecutionWorker::new(std::env::current_dir().unwrap());
-        let _active = turn_socket(&execution, &listener, "grant").await;
-        execution.state.lock().unwrap().draining = (0..MAX_DRAINING_WORKERS)
-            .map(|_| AbortOnDropHandle::new(tokio::spawn(std::future::pending())))
-            .collect();
-        let error = execution
-            .ensure_ready_for_turn(&gateway, "grant")
-            .await
-            .unwrap_err();
-        assert!(error.to_string().contains("before turn submission"));
-        let state = execution.state.lock().unwrap();
-        assert!(!state.worker.as_ref().unwrap().retire.is_cancelled());
-        assert_eq!(state.draining.len(), MAX_DRAINING_WORKERS);
-        assert!(state.draining.iter().all(|task| !task.is_finished()));
-    }
+    mod rotation;
 
     #[tokio::test]
     async fn changing_workspace_aborts_previous_worker() {
@@ -883,7 +999,22 @@ mod tests {
 
     #[tokio::test]
     async fn provider_reattaches_after_preflight_disconnect_before_only_turn() {
+        let _sandbox = crate::auth::test_sandbox::AuthTestSandbox::new().unwrap();
+        for scoped in [false, true] {
+            let _policy = crate::tool::register_session_tool_policy(
+                "mobile_session",
+                scoped.then(|| ["read".to_owned()].into()),
+                Default::default(),
+            );
+            tokio::time::timeout(Duration::from_secs(15), check_preflight_reattach(scoped))
+                .await
+                .unwrap();
+        }
+    }
+
+    async fn check_preflight_reattach(scoped: bool) {
         use futures::StreamExt;
+        use tokio::io::AsyncReadExt;
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let gateway = format!("http://{}", listener.local_addr().unwrap());
         let execution = ExecutionWorker::new(std::env::current_dir().unwrap());
@@ -925,7 +1056,11 @@ mod tests {
             .await
             .unwrap();
             drop(check);
-            let body = r#"{"capabilities":["turn_context.v1","turns.cancel.v1"]}"#;
+            let body = if scoped {
+                r#"{"capabilities":["turn_context.v1","turns.cancel.v1","tool_scope.v1"]}"#
+            } else {
+                r#"{"capabilities":["turn_context.v1","turns.cancel.v1"]}"#
+            };
             health.get_mut().write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
             let (stream, _) = listener.accept().await.unwrap();
             let mut worker = BufReader::new(stream);
@@ -937,10 +1072,24 @@ mod tests {
             worker.get_mut().write_all(b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: jcode-exec-worker\r\nConnection: Upgrade\r\n\r\n").await.unwrap();
             let (stream, _) = listener.accept().await.unwrap();
             let mut turn = BufReader::new(stream);
-            assert!(
-                headers(&mut turn)
-                    .await
-                    .starts_with("POST /v1/sessions/mobile_session/turn ")
+            let head = headers(&mut turn).await;
+            let path = if scoped { "scoped-turn" } else { "turn" };
+            assert!(head.starts_with(&format!("POST /v1/sessions/mobile_session/{path} ")));
+            let len = head
+                .lines()
+                .find_map(|line| {
+                    let (key, value) = line.split_once(':')?;
+                    key.eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse::<usize>().unwrap())
+                })
+                .unwrap();
+            let mut body = vec![0; len];
+            turn.read_exact(&mut body).await.unwrap();
+            let request: jcode_serverless::gateway::TurnRequest =
+                serde_json::from_slice(&body).unwrap();
+            assert_eq!(
+                request.tool_scope().cloned(),
+                scoped.then(|| jcode_serverless::gateway::ToolScope::Only(vec!["read".to_owned()]))
             );
             let body = r#"{"response":"remote agent response"}"#;
             turn.get_mut().write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();

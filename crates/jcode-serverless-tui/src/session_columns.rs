@@ -3,7 +3,11 @@ use super::*;
 use unicode_width::UnicodeWidthStr;
 
 mod accounts;
-mod order;
+pub(super) mod order;
+mod versions;
+pub(super) use versions::{newest_baseline, semver_label};
+mod viewport;
+pub(super) use viewport::Viewport;
 
 pub(super) fn account_age(now: u64, created: Option<u64>) -> String {
     match created
@@ -81,16 +85,6 @@ pub(super) fn age_color(age: &str) -> ratatui::style::Color {
 
 /// Closed sessions are gray when they ended normally, red when the last turn
 /// failed or prompts were accepted but no turn ever completed.
-pub(super) fn is_onboarding_session(
-    snap: &GatewayStatusSnapshot,
-    tenant: &str,
-    session: &str,
-) -> bool {
-    snap.onboarding
-        .iter()
-        .any(|o| o.tenant_id == tenant && o.onboarding_sessions.iter().any(|s| s == session))
-}
-
 pub(super) fn closed_status_color(
     usage: Option<&jcode_serverless::gateway::SessionUsageSnapshot>,
 ) -> ratatui::style::Color {
@@ -112,6 +106,31 @@ const COST_COLOR: ratatui::style::Color = WARN;
 const ROUTE_SEP: char = '\u{1f}';
 
 struct Columns([usize; 21]);
+
+struct RowColors {
+    status: ratatui::style::Color,
+    route: ratatui::style::Color,
+    hours: ratatui::style::Color,
+    versions: [ratatui::style::Color; 2],
+}
+
+impl RowColors {
+    const HEADER: Self = Self {
+        status: HEADER,
+        route: MUTED,
+        hours: MUTED,
+        versions: [MUTED; 2],
+    };
+}
+
+// Most spaces in a row are separators and short runs of column padding.
+fn gap(width: usize) -> ratatui::text::Span<'static> {
+    const SPACES: &str = "                                                                ";
+    match SPACES.get(..width) {
+        Some(text) => ratatui::text::Span::styled(text, Style::default().fg(MUTED)),
+        None => s(" ".repeat(width), MUTED),
+    }
+}
 
 /// Display order: the runtime kind sits right after session status and the
 /// client build provenance, main-branch and auto-update flags right after versions.
@@ -244,13 +263,10 @@ impl Columns {
         cells: [&str; 21],
         width: usize,
         heading: bool,
-        color: ratatui::style::Color,
-        route_color: ratatui::style::Color,
-        hours_color: ratatui::style::Color,
+        colors: RowColors,
         prompt_count: Option<u64>,
-        version_colors: [ratatui::style::Color; 2],
     ) -> Line<'static> {
-        let mut spans = Vec::new();
+        let mut spans = Vec::with_capacity(48);
         let show_age = self.0[1] >= 19;
         for i in ORDER {
             let (size, value) = (self.0[i], cells[i]);
@@ -258,7 +274,7 @@ impl Columns {
                 continue;
             }
             if !spans.is_empty() {
-                spans.push(s(" ", MUTED));
+                spans.push(gap(1));
             }
             if !heading
                 && i == 6
@@ -281,9 +297,9 @@ impl Columns {
                         clip_str(value, remaining - 1)
                     };
                     let pad = remaining - 1 - preview.width();
-                    spans.push(s(" ", MUTED));
+                    spans.push(gap(1));
                     spans.push(s(preview, INK));
-                    spans.push(s(" ".repeat(pad), MUTED));
+                    spans.push(gap(pad));
                 }
                 continue;
             }
@@ -302,7 +318,7 @@ impl Columns {
                         if w == 0 {
                             break;
                         }
-                        spans.push(s(" ", MUTED));
+                        spans.push(gap(1));
                     }
                     let text = clip_str(text, w);
                     let pad = w.saturating_sub(text.width());
@@ -310,11 +326,11 @@ impl Columns {
                         (true, _) => HEADER,
                         _ if text == "-" => MUTED,
                         (false, 0) => model_color(model),
-                        _ => route_color,
+                        _ => colors.route,
                     };
                     spans.push(if heading { bold(text, fg) } else { s(text, fg) });
                     if pad != 0 {
-                        spans.push(s(" ".repeat(pad), MUTED));
+                        spans.push(gap(pad));
                     }
                 }
                 continue;
@@ -332,16 +348,16 @@ impl Columns {
                     },
                 )),
                 (false, 2) if let Some((runtime, client)) = text.split_once('/') => {
-                    spans.push(s(runtime, version_colors[0]));
+                    spans.push(s(runtime, colors.versions[0]));
                     spans.push(s("/", MUTED));
-                    spans.push(s(client, version_colors[1]));
+                    spans.push(s(client, colors.versions[1]));
                 }
                 (false, 3)
                     if let Some((input, output)) = text.split_once(' ')
                         && input.ends_with('↑') =>
                 {
                     spans.push(s(input, token_volume_color(input, INPUT_STEPS)));
-                    spans.push(s(" ", MUTED));
+                    spans.push(gap(1));
                     spans.push(s(output, token_volume_color(output, OUTPUT_STEPS)));
                 }
                 (false, _) => {
@@ -349,18 +365,18 @@ impl Columns {
                         MUTED
                     } else {
                         match i {
-                            0 => color,
+                            0 => colors.status,
                             1 => age_color(age),
                             3 => token_volume_color(value, INPUT_STEPS),
                             4 => cost_volume_color(value),
                             13 => COST_COLOR,
                             16 => build_color(value),
                             17 | 18 => flag_color(value),
-                            5 => route_color,
+                            5 => colors.route,
                             7 | 12 => ACCENT,
                             8 => INPUT_COLOR,
                             9 => HEADER,
-                            10 => hours_color,
+                            10 => colors.hours,
                             11 => match value {
                                 "free" => WARN,
                                 "plus" | "pro" | "max" | "ultra" | "flagship" => GOOD,
@@ -376,7 +392,7 @@ impl Columns {
                 }
             }
             if pad != 0 {
-                spans.push(s(" ".repeat(pad), MUTED));
+                spans.push(gap(pad));
             }
             if i == 1 && show_age {
                 let cell = format!(" {:<4}", clip_str(age, 4));
@@ -389,13 +405,6 @@ impl Columns {
         }
         fit_line(spans, width)
     }
-}
-
-pub(super) fn semver_label(raw: &str) -> Option<&str> {
-    let raw = raw.trim();
-    let value = raw.strip_prefix('v').unwrap_or(raw);
-    semver::Version::parse(value).ok()?;
-    Some(value.split_once('+').map_or(value, |(core, _)| core))
 }
 
 /// Self-reported build provenance carried as semver build metadata on the
@@ -505,87 +514,6 @@ fn os_label(raw: &str) -> &str {
     }
 }
 
-fn freshness(raw: Option<&str>, baseline: Option<&str>) -> ratatui::style::Color {
-    let parse = |s: Option<&str>| {
-        s.and_then(semver_label)
-            .and_then(|v| semver::Version::parse(v).ok())
-    };
-    let (Some(version), Some(stable)) = (parse(raw), parse(baseline)) else {
-        return MUTED;
-    };
-    if !stable.pre.is_empty() {
-        return MUTED;
-    }
-    // Green when at or ahead of the latest release at the time, then yellow,
-    // orange, red as the client falls further behind.
-    if version.cmp_precedence(&stable) != std::cmp::Ordering::Less {
-        return GOOD;
-    }
-    let minors_behind = if version.major < stable.major {
-        u64::MAX
-    } else {
-        stable.minor.saturating_sub(version.minor)
-    };
-    match minors_behind {
-        0 => WARN,
-        1 => ratatui::style::Color::Rgb(255, 150, 90),
-        _ => BAD,
-    }
-}
-
-/// Newest stable release any session observed, used when a session's own
-/// baseline is unknown (gateway had no fresh release info at the time).
-fn newest_baseline(snap: &GatewayStatusSnapshot) -> Option<&str> {
-    snap.session_usage
-        .iter()
-        .filter_map(|u| u.stable_version_at_use.as_deref())
-        .max_by_key(|v| semver_label(v).and_then(|v| semver::Version::parse(v).ok()))
-}
-
-#[test]
-fn freshness_uses_release_at_acceptance_not_lexical_order_or_build_metadata() {
-    for (version, color) in [
-        ("1.10.0+build", GOOD),
-        ("1.10.1", GOOD),
-        ("1.9.3", ratatui::style::Color::Rgb(255, 150, 90)),
-        ("1.8.0", BAD),
-        ("0.99.0", BAD),
-        ("1.11.0-dev", GOOD),
-        ("1.10.0-rc.1", WARN),
-        ("012345abc", MUTED),
-    ] {
-        assert_eq!(freshness(Some(version), Some("1.10.0")), color);
-    }
-    assert_eq!(freshness(Some("1.0.0"), None), MUTED);
-}
-
-fn version_pair(runtime: Option<&str>, client: Option<&str>, width: usize) -> String {
-    let (r, c) = (
-        runtime.and_then(semver_label).unwrap_or("-"),
-        client.and_then(semver_label).unwrap_or("-"),
-    );
-    let budget = width.saturating_sub(1);
-    let left = budget
-        .saturating_sub(c.width().min(budget / 2))
-        .min(r.width());
-    format!("{}/{}", clip_str(r, left), clip_str(c, budget - left))
-}
-
-#[test]
-fn paired_versions_keep_order_and_unknowns() {
-    assert_eq!(
-        version_pair(Some("v1.4.0"), Some("v1.5.0"), 19),
-        "1.4.0/1.5.0"
-    );
-    assert_eq!(version_pair(None, Some("1.5.0"), 19), "-/1.5.0");
-    assert_eq!(version_pair(Some("ba4233477"), None, 19), "-/-");
-    assert_eq!(version_pair(None, None, 19), "-/-");
-    assert_eq!(
-        version_pair(Some("1.5.0-preview.12"), Some("1.4.0"), 12),
-        "1.5.0…/1.4.0"
-    );
-}
-
 #[test]
 fn accounting_values_use_distinct_colors_and_unknowns_stay_neutral() {
     let draw = |tokens, cost| {
@@ -597,11 +525,11 @@ fn accounting_values_use_distinct_colors_and_unknowns_stay_neutral() {
             ],
             120,
             false,
-            GOOD,
-            MUTED,
-            MUTED,
+            RowColors {
+                status: GOOD,
+                ..RowColors::HEADER
+            },
             None,
-            [MUTED; 2],
         )
     };
     let line = draw("12K↑ 840↓", "$0.083");
@@ -633,7 +561,7 @@ fn compact_tokens(n: u64) -> String {
         let whole = (n + scale / 2) / scale;
         if whole < 1000 {
             let tenths = (n * 10 + scale / 2) / scale;
-            return if tenths < 1000 && tenths % 10 != 0 {
+            return if tenths < 1000 && !tenths.is_multiple_of(10) {
                 format!("{}.{}{suffix}", tenths / 10, tenths % 10)
             } else {
                 format!("{whole}{suffix}")
@@ -753,19 +681,39 @@ fn quota_hours(seconds: u64) -> String {
         return "<0.1h".into();
     }
     let tenths = seconds / 360;
-    if tenths % 10 == 0 {
+    if tenths.is_multiple_of(10) {
         format!("{}h", tenths / 10)
     } else {
         format!("{}.{}h", tenths / 10, tenths % 10)
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum SessionPage {
     Activity,
     Accounts,
     Environments,
 }
+
+#[derive(Clone, Copy)]
+pub(super) struct TableView {
+    page: SessionPage,
+    cursor: usize,
+    focused: bool,
+    now: u64,
+}
+
+impl SessionPage {
+    pub(super) fn view(self, cursor: usize, focused: bool, now: u64) -> TableView {
+        TableView {
+            page: self,
+            cursor,
+            focused,
+            now,
+        }
+    }
+}
+
 #[cfg(test)]
 pub(super) fn session_lines(
     snap: &GatewayStatusSnapshot,
@@ -776,15 +724,13 @@ pub(super) fn session_lines(
     now: u64,
 ) -> Vec<Line<'static>> {
     render_session_rows(
-        snap,
+        &Snapshot::prepare(snap.clone()),
         width,
         height,
-        cursor,
-        focused,
-        now,
-        SessionPage::Activity,
+        SessionPage::Activity.view(cursor, focused, now),
         None,
     )
+    .0
 }
 
 #[cfg(test)]
@@ -797,178 +743,243 @@ pub(super) fn account_lines(
     now: u64,
 ) -> Vec<Line<'static>> {
     render_session_rows(
-        snap,
+        &Snapshot::prepare(snap.clone()),
         width,
         height,
-        cursor,
-        focused,
-        now,
-        SessionPage::Accounts,
+        SessionPage::Accounts.view(cursor, focused, now),
         None,
     )
+    .0
 }
 
 /// `(tenant, session)` of the row under `cursor` on the session pages.
-pub(super) fn selected_session(
-    snap: &GatewayStatusSnapshot,
-    cursor: usize,
-) -> Option<(String, String)> {
-    let rows = order::rows(snap);
+pub(super) fn selected_session(snap: &Snapshot, cursor: usize) -> Option<(String, String)> {
+    let rows = &snap.rows;
     let row = rows.get(cursor).or_else(|| rows.last())?;
     Some((row.tenant.to_owned(), row.session.to_owned()))
 }
 
+#[cfg(test)]
 pub(super) fn render_session_rows(
-    snap: &GatewayStatusSnapshot,
+    snap: &Snapshot,
     width: usize,
     height: usize,
-    cursor: usize,
-    focused: bool,
-    now: u64,
-    page: SessionPage,
+    view: TableView,
     host: Option<&AwsHostStatus>,
-) -> Vec<Line<'static>> {
-    let columns = match page {
-        SessionPage::Activity => Columns::new(width),
-        SessionPage::Accounts => Columns::accounts(width),
-        SessionPage::Environments => Columns::environments(width),
-    };
-    let mut lines = vec![columns.row(
-        "AGE",
-        [
-            "SESSION STATUS",
-            "TENANT EMAIL",
-            "RUNTIME/CLIENT",
-            "TOKENS",
-            "API EST $",
-            "MODEL\u{1f}PROVIDER",
-            "LAST PROMPT",
-            "PLAN TITLE",
-            if columns.0[8] < 7 { "OS" } else { "LOCAL OS" },
-            "DIR / REPO",
-            "HOURS LEFT/TOTAL",
-            "SUBSCRIPTION",
-            "EXEC ENV",
-            "EC2 EST $/H",
-            "LAST ERROR",
-            "RUNTIME",
-            "BUILD",
-            "MAIN",
-            "AUTO",
-            "CPU% RAM DISK",
-            "FEEDBACK",
-        ],
-        width,
-        true,
-        HEADER,
-        MUTED,
-        MUTED,
-        None,
-        [MUTED; 2],
-    )];
-    let rows = order::rows(snap);
-    if rows.is_empty() {
-        lines.push(fit_line(vec![s("No sessions recorded.", MUTED)], width));
-        return lines;
+) -> (Vec<Line<'static>>, bool) {
+    let table = Table::new(snap, width, height, view);
+    let mut lines = vec![table.heading()];
+    let mut animated = false;
+    for key in table.rows(host) {
+        animated |= key.animated;
+        lines.push(table.row(key));
     }
-    let selected = cursor.min(rows.len() - 1);
-    let target = &rows[selected];
-    let last_error = |tenant: &str, session: &str| {
-        snap.session_usage
-            .iter()
-            .find(|u| u.tenant_id == tenant && u.session_id == session)
-            .and_then(|u| u.last_error.as_ref())
-    };
-    let feedback = |tenant: &str| {
-        if !matches!(page, SessionPage::Accounts) {
-            return None;
+    lines.extend(table.detail);
+    (lines, animated)
+}
+
+/// Layout is cheap to recompute on each cursor move. Only format a row when
+/// its painted cells aren't already available in the viewport.
+struct Table<'a> {
+    snap: &'a Snapshot,
+    columns: Columns,
+    width: usize,
+    page: SessionPage,
+    now: u64,
+    selected: Option<usize>,
+    visible: std::ops::Range<usize>,
+    detail: Option<Line<'static>>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct RowKey {
+    index: usize,
+    selected: bool,
+    animated: bool,
+    hourly: Option<f64>,
+}
+
+impl<'a> Table<'a> {
+    fn new(snap: &'a Snapshot, width: usize, height: usize, view: TableView) -> Self {
+        let TableView {
+            page,
+            cursor,
+            focused,
+            now,
+        } = view;
+        let columns = match page {
+            SessionPage::Activity => Columns::new(width),
+            SessionPage::Accounts => Columns::accounts(width),
+            SessionPage::Environments => Columns::environments(width),
+        };
+        let rows = &snap.rows;
+        let selected = cursor.min(rows.len().saturating_sub(1));
+        // A selection preview takes one row away from the scrolling body.
+        let detail = if rows.is_empty() {
+            Some(fit_line(vec![s("No sessions recorded.", MUTED)], width))
+        } else if focused && height >= 2 {
+            let target = &rows[selected];
+            match page {
+                SessionPage::Activity => target
+                    .usage
+                    .and_then(|i| snap.session_usage[i].last_error.as_ref())
+                    .map(|e| {
+                        let age = error_age(now, e.at_unix_s);
+                        Line::from(s(
+                            clip_str(&format!("Last error ({age} ago): {}", e.message), width),
+                            BAD,
+                        ))
+                    }),
+                SessionPage::Accounts => accounts::feedback(snap, &target.tenant).map(|value| {
+                    Line::from(s(clip_str(&format!("Feedback: {value}"), width), INK))
+                }),
+                SessionPage::Environments => None,
+            }
+        } else {
+            None
+        };
+        let height = height.saturating_sub(usize::from(detail.is_some()));
+        let first = (selected + 1).saturating_sub(height);
+        Self {
+            snap,
+            columns,
+            width,
+            page,
+            now,
+            selected: focused.then_some(selected),
+            visible: first..(first + height).min(rows.len()),
+            detail,
         }
-        accounts::feedback(snap, tenant)
-    };
-    let selected_feedback = if focused && height >= 2 && matches!(page, SessionPage::Accounts) {
-        feedback(target.tenant)
-    } else {
-        None
-    };
-    // Selecting a row reveals a full-width preview, also available on narrow screens.
-    let detail = (focused && matches!(page, SessionPage::Activity) && height >= 2)
-        .then(|| last_error(target.tenant, target.session))
-        .flatten();
-    let height =
-        height.saturating_sub(usize::from(detail.is_some() || selected_feedback.is_some()));
-    let first = (selected + 1).saturating_sub(height);
-    for (idx, row) in rows.iter().enumerate().skip(first).take(height) {
-        let (tenant, session) = (row.tenant, row.session);
+    }
+
+    fn heading(&self) -> Line<'static> {
+        let (columns, width) = (&self.columns, self.width);
+        columns.row(
+            "AGE",
+            [
+                "SESSION STATUS",
+                "TENANT EMAIL",
+                "RUNTIME/CLIENT",
+                "TOKENS",
+                "API EST $",
+                "MODEL\u{1f}PROVIDER",
+                "LAST PROMPT",
+                "PLAN TITLE",
+                if columns.0[8] < 7 { "OS" } else { "LOCAL OS" },
+                "DIR / REPO",
+                "HOURS LEFT/TOTAL",
+                "SUBSCRIPTION",
+                "EXEC ENV",
+                "EC2 EST $/H",
+                "LAST ERROR",
+                "RUNTIME",
+                "BUILD",
+                "MAIN",
+                "AUTO",
+                "CPU% RAM DISK",
+                "FEEDBACK",
+            ],
+            width,
+            true,
+            RowColors::HEADER,
+            None,
+        )
+    }
+
+    fn rows(&self, host: Option<&AwsHostStatus>) -> impl Iterator<Item = RowKey> {
+        let allocation = if self.columns.0[13] > 0 {
+            cost::allocation(self.snap, host)
+        } else {
+            None
+        };
+        self.visible.clone().map(move |index| {
+            let row = &self.snap.rows[index];
+            RowKey {
+                index,
+                selected: self.selected == Some(index),
+                // At width one fit_line replaces the whole row with an ellipsis.
+                animated: self.width > 1 && self.columns.0[0] != 0 && row.animated(),
+                // Key the effective value, including host identity/state and rate overrides.
+                hourly: allocation.as_ref().map(|rate| rate(&row.tenant)),
+            }
+        })
+    }
+
+    fn row(&self, key: RowKey) -> Line<'static> {
+        let (snap, columns, now, width) = (self.snap, &self.columns, self.now, self.width);
+        let row = &snap.rows[key.index];
+        let (tenant, session) = (row.tenant.as_str(), row.session.as_str());
         let (label, color) = row.status(snap, now, width);
         // Gateway-proven onboarding session (tenant had never completed a turn).
         // Marked on the email so the status column keeps its full width.
         let email = if row.background && columns.0[0] == 0 {
-            format!("BG {}", tenant_email(snap, tenant))
-        } else if is_onboarding_session(snap, tenant, session) {
-            format!("◆ {}", tenant_email(snap, tenant))
+            format!("BG {}", snap.email(tenant))
+        } else if row.onboarding {
+            format!("◆ {}", snap.email(tenant))
         } else {
-            tenant_email(snap, tenant).to_owned()
+            snap.email(tenant).to_owned()
         };
-        let usage = snap
-            .session_usage
-            .iter()
-            .find(|u| u.tenant_id == tenant && u.session_id == session);
-        let provider = if let Some(usage) = usage {
+        let usage = row.usage.map(|i| &snap.session_usage[i]);
+        let provider = if columns.0[5] == 0 {
+            None
+        } else if let Some(usage) = usage {
             usage.provider.as_deref()
         } else {
-            snap.recent_turns
-                .iter()
-                .filter(|t| t.tenant_id == tenant && t.session_id == session)
-                .max_by_key(|t| t.at_unix_s)
-                .map(|t| t.provider.as_str())
+            row.turn.map(|i| snap.recent_turns[i].provider.as_str())
         };
-        let route = match (provider, usage.and_then(|u| u.model.as_deref())) {
-            (Some(p), Some(m)) => format!("{m}{ROUTE_SEP}{p}"),
-            (Some(p), None) => format!("-{ROUTE_SEP}{p}"),
-            (None, Some(m)) => format!("{m}{ROUTE_SEP}-"),
-            _ => format!("-{ROUTE_SEP}-"),
+        let route = if columns.0[5] > 0 {
+            let model = usage.and_then(|u| u.model.as_deref()).unwrap_or("-");
+            format!("{model}{ROUTE_SEP}{}", provider.unwrap_or("-"))
+        } else {
+            String::new()
         };
-        let tokens = token_pair(
-            usage.and_then(|u| u.input_tokens),
-            usage.and_then(|u| u.output_tokens),
-            usage.and_then(|u| u.tokens),
-        );
-        let cost = usage.and_then(|u| u.api_cost_usd).map(cost);
-        let dir = snap
-            .active_workers
-            .iter()
-            .filter(|w| w.tenant_id == tenant && w.session_id == session)
-            .max_by_key(|w| w.connected_at_unix_s)
-            .and_then(|w| w.workdir.as_deref())
+        let tokens = if columns.0[3] > 0 {
+            token_pair(
+                usage.and_then(|u| u.input_tokens),
+                usage.and_then(|u| u.output_tokens),
+                usage.and_then(|u| u.tokens),
+            )
+        } else {
+            String::new()
+        };
+        let cost = usage
+            .filter(|_| columns.0[4] > 0)
+            .and_then(|u| u.api_cost_usd)
+            .map(cost);
+        let dir = row
+            .worker
+            .and_then(|i| snap.active_workers[i].workdir.as_deref())
             .unwrap_or("-");
-        let baseline = usage
-            .and_then(|u| u.stable_version_at_use.as_deref())
-            .or_else(|| newest_baseline(snap));
-        let versions = version_pair(
-            usage.and_then(|u| u.runtime_version.as_deref()),
-            usage.and_then(|u| u.client_version.as_deref()),
-            columns.0[2],
-        );
-        let entitlement = snap
-            .tenant_entitlements
-            .iter()
-            .find(|e| e.tenant_id == tenant);
-        let quota = match entitlement.map(|e| (e.remaining_seconds, e.limit_seconds)) {
+        let runtime = usage.and_then(|u| u.runtime_version.as_deref());
+        let client = usage.and_then(|u| u.client_version.as_deref());
+        let (versions, version_colors) = if columns.0[2] > 0 {
+            let baseline = usage
+                .and_then(|u| u.stable_version_at_use.as_deref())
+                .or(snap.baseline.as_deref());
+            versions::pair(runtime, client, baseline, columns.0[2])
+        } else {
+            (String::new(), [MUTED; 2])
+        };
+        let entitlement = snap.entitlement(tenant);
+        let quota = match entitlement
+            .filter(|_| columns.0[10] > 0)
+            .map(|e| (e.remaining_seconds, e.limit_seconds))
+        {
             Some((Some(left), Some(total))) => {
                 format!("{}/{}", quota_hours(left), quota_hours(total))
             }
             Some((None, Some(total))) => format!("-/{}", quota_hours(total)),
             _ => "-".into(),
         };
-        let hardware = if columns.0[13] > 0 {
-            cost::tenant_compute_usd_per_hour(snap, host, tenant)
-                .map(|v| format!("${v:.5}"))
-                .unwrap_or_else(|| "-".into())
+        let hardware = key.hourly.map(|rate| format!("${rate:.5}"));
+        let resources = if columns.0[19] > 0 {
+            session_resources(snap, tenant, session)
         } else {
             String::new()
         };
-        let resources = session_resources(snap, tenant, session);
-        let env_name = usage.and_then(|u| u.execution_env.as_deref());
+        let env_name = usage
+            .filter(|_| columns.0[12] > 0)
+            .and_then(|u| u.execution_env.as_deref());
         let env_label = match (env_name, usage.and_then(|u| u.execution_env_local)) {
             (Some(name), Some(local)) => {
                 format!("[{}] {name}", if local { "local" } else { "remote" })
@@ -977,9 +988,15 @@ pub(super) fn render_session_rows(
             (None, Some(_)) => "-".to_owned(),
         };
         let error_cell = usage
+            .filter(|_| columns.0[14] > 0)
             .and_then(|u| u.last_error.as_ref())
             .map(|e| format!("{} ago {}", error_age(now, e.at_unix_s), e.message));
-        let mut line = columns.row(
+        let feedback = if self.page == SessionPage::Accounts {
+            accounts::feedback(snap, tenant)
+        } else {
+            None
+        };
+        let line = columns.row(
             &account_age(now, entitlement.and_then(|e| e.account_created_at_unix_s)),
             [
                 &label,
@@ -1002,64 +1019,44 @@ pub(super) fn render_session_rows(
                 &quota,
                 entitlement.and_then(|e| e.plan.as_deref()).unwrap_or("-"),
                 &env_label,
-                &hardware,
+                hardware.as_deref().unwrap_or("-"),
                 error_cell.as_deref().unwrap_or("-"),
                 // Gateway sessions run here even when EXEC ENV points to a local worker.
                 "serverless",
-                &build_label(usage.and_then(|u| u.client_version.as_deref())),
-                client_flag(usage.and_then(|u| u.client_version.as_deref()), "main"),
-                client_flag(usage.and_then(|u| u.client_version.as_deref()), "au"),
+                &build_label(client.filter(|_| columns.0[16] > 0)),
+                client_flag(client.filter(|_| columns.0[17] > 0), "main"),
+                client_flag(client.filter(|_| columns.0[18] > 0), "au"),
                 &resources,
-                feedback(tenant).as_deref().unwrap_or("-"),
+                feedback.as_deref().unwrap_or("-"),
             ],
             width,
             false,
-            color,
-            provider.map_or(MUTED, provider_color),
-            entitlement
-                .and_then(|e| {
-                    let (left, total) = (e.remaining_seconds?, e.limit_seconds?);
-                    if total == 0 {
-                        return Some(if left == 0 { BAD } else { MUTED });
-                    }
-                    Some(health_color(
-                        (100 * u128::from(left.min(total))).div_ceil(u128::from(total)) as u8,
-                    ))
-                })
-                .unwrap_or(MUTED),
+            RowColors {
+                status: color,
+                route: provider.map_or(MUTED, provider_color),
+                versions: version_colors,
+                hours: entitlement
+                    .and_then(|e| {
+                        let (left, total) = (e.remaining_seconds?, e.limit_seconds?);
+                        if total == 0 {
+                            return Some(if left == 0 { BAD } else { MUTED });
+                        }
+                        Some(health_color(
+                            (100 * u128::from(left.min(total))).div_ceil(u128::from(total)) as u8,
+                        ))
+                    })
+                    .unwrap_or(MUTED),
+            },
             usage
                 .filter(|_| !row.background)
                 .and_then(|u| u.prompt_count),
-            [
-                freshness(usage.and_then(|u| u.runtime_version.as_deref()), baseline),
-                freshness(usage.and_then(|u| u.client_version.as_deref()), baseline),
-            ],
         );
-        if focused && idx == selected {
-            line = line.style(Style::default().bg(SELECTION));
+        if key.selected {
+            line.style(Style::default().bg(SELECTION))
+        } else {
+            line
         }
-        lines.push(line);
     }
-    if let Some(value) = selected_feedback {
-        lines.push(Line::from(s(
-            clip_str(&format!("Feedback: {value}"), width),
-            INK,
-        )));
-    }
-    if let Some(e) = detail {
-        lines.push(Line::from(s(
-            clip_str(
-                &format!(
-                    "Last error ({} ago): {}",
-                    error_age(now, e.at_unix_s),
-                    e.message
-                ),
-                width,
-            ),
-            BAD,
-        )));
-    }
-    lines
 }
 
 /// Executor CPU share of the host over the last window, peak heap of the

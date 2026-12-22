@@ -2,7 +2,7 @@
 //!
 //! `agy` reports *remaining* fractions, while [`UsageLimit::usage_percent`]
 //! is *used* percent, so every bucket is inverted before it reaches a report.
-use super::{ProviderUsage, UsageLimit, attach_activity, auth};
+use super::{ProviderUsage, UsageLimit, auth, sourced};
 use serde::Deserialize;
 use std::process::Stdio;
 use std::time::Duration;
@@ -62,12 +62,11 @@ pub(super) fn enqueue(tasks: &mut JoinSet<Option<ProviderUsage>>) -> usize {
             .await
             .ok()
             .flatten();
-        let mut report = match fetch_agy_limits().await {
+        let report = match fetch_agy_limits().await {
             Ok(limits) if !limits.is_empty() => report_with_limits(turns, limits),
             _ => local_report(turns),
         };
-        attach_activity(&mut report, "antigravity");
-        Some(report)
+        Some(sourced(report, "antigravity"))
     });
     1
 }

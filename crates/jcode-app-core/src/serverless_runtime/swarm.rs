@@ -98,7 +98,7 @@ impl Hub {
                     .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'),
             "invalid swarm scope"
         );
-        let root = scoped_session_id(ctx.tenant_id(), session);
+        let root = ctx.execution_scope(session);
         ensure!(
             !root.starts_with("gateway-swarm:::"),
             "reserved swarm namespace"
@@ -213,7 +213,9 @@ impl Hub {
         let endpoint = Endpoint::coordinator(room, ctx.clone(), provider.clone(), queue)?
             .install(registry)
             .await;
-        endpoint.schedule_lanes();
+        if registry.turn_allows("swarm") && registry.turn_allows("todo") {
+            endpoint.schedule_lanes();
+        }
         Ok(endpoint)
     }
 }
@@ -374,6 +376,7 @@ impl Room {
 struct Coordinator {
     ctx: TenantContext,
     provider: Arc<dyn Provider>,
+    tool_scope: Option<Arc<jcode_serverless::gateway::ToolScope>>,
     vault_sync: jcode_serverless::gateway::LiveVaultSync,
     // Keep the queue alive until detach, even if the agent was cancelled.
     queue: SoftInterruptQueue,
@@ -519,6 +522,7 @@ impl Endpoint {
             launch: Some(Coordinator {
                 ctx,
                 provider,
+                tool_scope: None,
                 vault_sync: jcode_serverless::gateway::LiveVaultSync::capture(),
                 queue,
             }),
@@ -698,7 +702,10 @@ impl Endpoint {
             &["list", "message", "status"]
         }
     }
-    async fn install(self, registry: &Registry) -> Arc<Self> {
+    async fn install(mut self, registry: &Registry) -> Arc<Self> {
+        if let Some(root) = &mut self.launch {
+            root.tool_scope = registry.turn_scope();
+        }
         let endpoint = Arc::new(self);
         if let Some(todo) = registry.unregister("todo").await {
             registry
@@ -891,6 +898,8 @@ impl Endpoint {
             .as_ref()
             .context("only a coordinator can spawn")?;
         let room = self.room.clone();
+        // Limit simultaneous work, not the lifetime of a session. Terminal
+        // members remain in the journal for status, reports and waits.
         let permit = room
             .limit
             .clone()
@@ -910,10 +919,6 @@ impl Endpoint {
                 .keys()
                 .any(|key| state.saved.members[key].detail.as_ref() == Some(&lane)),
             "lane already active"
-        );
-        ensure!(
-            state.saved.members.len() < 256,
-            "session worker history limit reached"
         );
         let mut todos = crate::todo::load_todos(&room.root)?;
         // A manual retry can name an existing lane after it finished. Linking
@@ -968,6 +973,8 @@ impl Endpoint {
         drop(state);
         let ctx = coordinator.ctx.clone();
         let provider = coordinator.provider.clone();
+        // Worker setup can run after the parent agent and its policy are gone.
+        let scope = coordinator.tool_scope.clone();
         let id = child.clone();
         tokio::spawn(async move {
             use futures::FutureExt;
@@ -977,7 +984,7 @@ impl Endpoint {
                 // already durable, so a panic must finish this worker, not
                 // strand it as active or cause the scheduler to replay it.
                 let provider = provider.fork();
-                let registry = serverless_registry(provider.clone()).await;
+                let registry = tool_scope::registry(provider.clone(), scope).await;
                 let _endpoint = Endpoint {
                     room: room.clone(),
                     caller: id.clone(),
@@ -986,6 +993,10 @@ impl Endpoint {
                 .install(&registry)
                 .await;
                 let mut session = Session::create_with_id(id.clone(), None, None);
+                let mobile = remote_exec::sandbox::managed(&room.root);
+                if mobile {
+                    session.system_prompt = Some(super::sandbox::system_prompt(true));
+                }
                 session.use_external_store();
                 // This is a fresh worker, not a saved model selection. The fork
                 // already owns the route and rotation policy. Let Agent read
@@ -1008,6 +1019,9 @@ impl Endpoint {
                 .map(str::to_owned)
                 .collect();
                 let mut agent = Agent::new_with_session(provider, registry, session, Some(allowed));
+                if mobile {
+                    agent.set_memory_enabled(false);
+                }
                 crate::tool::restrict_swarm_child(&room.root, &id)?;
                 room.attach(&id, agent.soft_interrupt_queue())?;
                 agent

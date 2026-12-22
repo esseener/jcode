@@ -1,13 +1,19 @@
 //! A completed handoff, never a transport failure, authorizes continuation.
+use super::credential_lifecycle::sandbox;
 use super::*;
 use futures::TryStreamExt;
-use jcode_serverless::gateway::{LiveTurnProgress, SERVING_MODEL_HEADER, TurnRequest};
+use jcode_serverless::gateway::{
+    LiveTurnProgress, RESPONSE_USAGE_HEADER, ResponseUsage, SERVING_MODEL_HEADER,
+    SESSION_API_COST_HEADER, TurnRequest,
+};
 use reqwest::StatusCode;
 
 #[path = "receipt.rs"]
 mod receipt;
+pub(super) use receipt::exact_reply;
 
 pub(super) struct NativeTurn<'a> {
+    pub local_input: Option<&'a continuity::LocalInput>,
     pub execution: &'a exec_worker::ExecutionWorker,
     pub generation: u64,
     pub grant_lifecycle: Option<&'a credential_lifecycle::GrantLifecycle>,
@@ -20,6 +26,37 @@ pub(super) struct FinishedTurn {
     pub response: String,
     pub served_account: Option<String>,
     pub served_model: Option<String>,
+    pub response_usage: Option<ResponseUsage>,
+    #[serde(
+        default,
+        deserialize_with = "jcode_provider_core::deserialize_session_api_cost"
+    )]
+    pub session_api_cost: Option<SessionApiCost>,
+}
+
+impl FinishedTurn {
+    /// Counter layout describes the native transport, never the model id. A
+    /// delegated worker has its own local evidence and cannot use this path.
+    pub(super) fn native_usage(&self, provider: &str) -> Option<ResponseUsage> {
+        let mut usage = self.response_usage?;
+        let model = self.served_model.as_deref()?;
+        if !matches!(provider, "openai" | "anthropic")
+            || !jcode_serverless::gateway::valid_served_model(model)
+            || !exact_route::compatible(provider, None, model)
+            || usage.is_empty()
+        {
+            return None;
+        }
+        let layout = jcode_provider_core::input_includes_cache(provider)?;
+        if usage
+            .input_includes_cache
+            .is_some_and(|included| included != layout)
+        {
+            return None;
+        }
+        usage.input_includes_cache = Some(layout);
+        Some(usage)
+    }
 }
 
 pub(super) enum TurnOutcome {
@@ -115,15 +152,30 @@ pub(super) async fn submit(
     native: Option<&NativeTurn<'_>>,
 ) -> Result<FinishedTurn> {
     // Claim the session before a second daemon can attach a competing worker.
-    let owner = in_flight::enter(gateway_url, session_id)?;
+    let local = native.and_then(|n| n.local_input);
+    let mut owner = match local {
+        Some(input) => Some(input.owner()?),
+        None => in_flight::enter(gateway_url, session_id)?,
+    };
+    if let Some(input) = local {
+        // Do not supersede an orphaned desktop turn. Its owner may have
+        // disappeared while the gateway was still executing it.
+        anyhow::ensure!(
+            owner
+                .as_mut()
+                .is_some_and(|guard| matches!(guard.previous(), Ok(None))),
+            continuity::UNVERIFIED
+        );
+        input.validate(session_id, gateway_url, grant)?;
+    }
     // Only initial setup is repeatable. Neither /turn nor a handoff /resume
     // can be reached from the reconnect loop.
     let prepared;
-    let (grant, progress_mode) = if let Some(native) = native {
+    let (grant, progress_mode, mut initial) = if let Some(native) = native {
         prepared = native
             .prepare(gateway_url, session_id, grant, &request)
             .await?;
-        (prepared.0.as_str(), prepared.1)
+        (prepared.grant.as_str(), prepared.progress, Some(&prepared))
     } else {
         if let Some(context) = &request.context {
             conversation::require_context_support(
@@ -134,9 +186,14 @@ pub(super) async fn submit(
             .await?;
         }
         // Standalone turns have no live progress consumer.
-        (grant, conversation::ProgressMode::Stream)
+        (grant, conversation::ProgressMode::Stream, None)
     };
     let turn_id = uuid::Uuid::new_v4().to_string();
+    let revision_supported = initial.is_some_and(|prepared| prepared.continuity);
+    if let Some(input) = local {
+        input.validate(session_id, gateway_url, grant)?;
+        input.require_revision_support(revision_supported)?;
+    }
     // Stop always targets the same turn, even while the worker is reattaching.
     // Keep its connection pool separate from the retiring gateway's sockets.
     let cancel = cancellation::register(
@@ -145,6 +202,9 @@ pub(super) async fn submit(
         session_id,
         grant,
         &turn_id,
+        native
+            .and_then(|turn| turn.grant_lifecycle)
+            .map(|grants| (grants, request.provider.as_str())),
     );
     let recorded = owner.map(|owner| owner.record(&turn_id)).transpose()?;
     let turn = Submission {
@@ -162,7 +222,7 @@ pub(super) async fn submit(
     let mut resume: Option<String> = None;
     let mut tokens = std::collections::HashSet::new();
     loop {
-        let result = turn.attempt(resume.as_deref()).await;
+        let result = turn.attempt(resume.as_deref(), initial.take()).await;
         // In particular, a failed resume must not trigger the fresh-turn
         // missing-vault-account retry in ServerlessGatewayProvider::complete.
         let outcome = if resume.is_some() {
@@ -171,7 +231,14 @@ pub(super) async fn submit(
             result?
         };
         match outcome {
-            TurnOutcome::Finished(result) => return Ok(result),
+            TurnOutcome::Finished(result) => {
+                if let Some(input) = local
+                    && let Some((guard, _)) = recorded
+                {
+                    input.received(turn_id.clone(), revision_supported, guard);
+                }
+                return Ok(result);
+            }
             TurnOutcome::Handoff(token) => {
                 let native = native.context("hosted turn outcome unknown: unsolicited handoff")?;
                 turn.check_cancelled()?;
@@ -179,6 +246,16 @@ pub(super) async fn submit(
                     tokens.insert(token.clone()),
                     "hosted turn outcome unknown: repeated handoff"
                 );
+                // Do this before starting the successor, not asynchronously in the
+                // progress consumer. A legacy successor may never send a root RPC.
+                if let Some(key) = turn
+                    .request
+                    .context
+                    .as_ref()
+                    .and_then(|ctx| ctx.inference_binding.as_deref())
+                {
+                    inference::reset_response_usage(key, session_id);
+                }
                 if native.progress.send(Progress::Handoff).await.is_err() {
                     crate::logging::debug("Handoff progress receiver closed");
                 }
@@ -214,6 +291,140 @@ struct Submission<'a> {
     supersede_stale: Option<uuid::Uuid>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PostKind {
+    Initial,
+    WithoutDevice,
+    Resume,
+}
+
+// Never reuse a connection to a draining gateway. A dedicated path prevents
+// older servers ignoring a handoff token and replaying /turn. Credentials are
+// request headers, not client defaults shared by progress or result lookups.
+fn turn_post(
+    gateway: &str,
+    session: &str,
+    kind: PostKind,
+    scoped: bool,
+    authorization: impl FnOnce() -> Option<reqwest::header::HeaderValue>,
+) -> Result<(reqwest::Client, reqwest::RequestBuilder, String)> {
+    use jcode_serverless::gateway::{CAP_ENV_SANDBOX_V1, CAPABILITIES_HEADER, valid_session_id};
+    const BASE: &str = "turns.v1,turns.recovery.v1";
+    // Health is a separate connection. During a rollback an older executor
+    // would accept /turn or /resume and ignore the unknown tool_scope field.
+    let path = match (kind == PostKind::Resume, scoped) {
+        (false, false) => "turn",
+        (true, false) => "resume",
+        (false, true) => "scoped-turn",
+        (true, true) => "scoped-resume",
+    };
+    let url = format!(
+        "{}/v1/sessions/{session}/{path}",
+        gateway.trim_end_matches('/')
+    );
+    if kind != PostKind::Resume
+        && gateway == DEFAULT_SERVERLESS_URL
+        && valid_session_id(session)
+        && let Some(bearer) = authorization()
+        && let Ok(client) = sandbox::direct_client()
+    {
+        let post = client
+            .post(&url)
+            .header(CAPABILITIES_HEADER, format!("{BASE},{CAP_ENV_SANDBOX_V1}"))
+            .header(reqwest::header::AUTHORIZATION, bearer);
+        return Ok((client, post, url));
+    }
+    anyhow::ensure!(
+        kind != PostKind::WithoutDevice,
+        "Device unavailable and sandbox authorization changed before submission. No turn was sent."
+    );
+    let client = build_client(gateway, None)?;
+    let post = client.post(&url).header(CAPABILITIES_HEADER, BASE);
+    Ok((client, post, url))
+}
+
+const STALE_REVISION: &str = "session revision changed; reopen to sync the original chat";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Rejection {
+    BeforeWork,
+    SyncRequired,
+}
+
+// Inspect the actual terminal frame, not an error chain that may quote one.
+// In particular, a generic 409 can be a tool with an unknown outcome.
+fn rejection(status: StatusCode, body: &str, observed: bool) -> Option<Rejection> {
+    if !status.is_client_error()
+        || observed
+        || body.trim().is_empty()
+        || crate::network_retry::hosted_turn_stop(body).is_some()
+    {
+        return None;
+    }
+    match status.as_u16() {
+        400 | 401 | 402 | 403 | 404 | 413 | 422 | 429 => Some(Rejection::BeforeWork),
+        409 if routing_consent::from_response(body).is_some() => Some(Rejection::BeforeWork),
+        409 => match body.trim() {
+            STALE_REVISION
+            | "session already has an active turn"
+            | "session already owned or unavailable"
+            | "invalid or unavailable handoff" => Some(Rejection::SyncRequired),
+            "turn execution or persistence failed: selected serverless account is not in the uploaded vault"
+            | "turn execution or persistence failed: selected serverless account is cooling down"
+            | "turn execution or persistence failed: AuthProxy routing revision changed during account selection"
+            | "turn execution or persistence failed: Jcode could not refresh the selected serverless login. Check /login or choose another account with /model."
+            | "turn execution or persistence failed: exact route account unavailable"
+            | "turn execution or persistence failed: no BYOK pool account currently available" => {
+                Some(Rejection::BeforeWork)
+            }
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+#[test]
+fn only_explicit_pre_work_refusals_can_retire_the_pending_identity() {
+    for body in [STALE_REVISION, "session already has an active turn"] {
+        assert_eq!(
+            rejection(StatusCode::CONFLICT, body, false),
+            Some(Rejection::SyncRequired)
+        );
+        assert_eq!(rejection(StatusCode::CONFLICT, body, true), None);
+    }
+    let consent = jcode_provider_core::ProviderFailoverPrompt {
+        from_provider: "anthropic".into(),
+        from_label: "Work".into(),
+        to_provider: "openai".into(),
+        to_label: "Backup".into(),
+        target_route: None,
+        reason: "quota".into(),
+        estimated_input_chars: 10,
+        estimated_input_tokens: 3,
+    }
+    .to_error_message();
+    assert_eq!(
+        rejection(StatusCode::CONFLICT, &consent, false),
+        Some(Rejection::BeforeWork)
+    );
+    assert_eq!(rejection(StatusCode::CONFLICT, &consent, true), None);
+    for (status, body) in [
+        (StatusCode::CONFLICT, "session state unavailable"),
+        (
+            StatusCode::CONFLICT,
+            "turn execution or persistence failed: hosted turn not replayable: selected serverless account is cooling down",
+        ),
+        (
+            StatusCode::TOO_MANY_REQUESTS,
+            "hosted turn outcome unknown: quota",
+        ),
+        (StatusCode::BAD_GATEWAY, "failed"),
+        (StatusCode::BAD_REQUEST, ""),
+    ] {
+        assert_eq!(rejection(status, body, false), None);
+    }
+}
+
 impl Submission<'_> {
     fn check_cancelled(&self) -> Result<()> {
         anyhow::ensure!(
@@ -226,27 +437,76 @@ impl Submission<'_> {
         Ok(())
     }
 
-    async fn attempt(&self, resume: Option<&str>) -> Result<TurnOutcome> {
-        // Never reuse a connection to a draining gateway. A dedicated path
-        // prevents older servers ignoring the token and replaying /turn.
-        let client = build_client(self.gateway_url, None)?;
-        let path = if resume.is_some() { "resume" } else { "turn" };
-        let url = format!(
-            "{}/v1/sessions/{}/{path}",
-            self.gateway_url.trim_end_matches('/'),
-            self.session_id
-        );
-        let mut post = client
-            .post(&url)
+    async fn attempt(
+        &self,
+        resume: Option<&str>,
+        prepared: Option<&preflight::Prepared>,
+    ) -> Result<TurnOutcome> {
+        self.check_cancelled()?;
+        let initial = self.native.filter(|_| resume.is_none());
+        // A replacement generation may silently ignore a restriction that
+        // the original gateway understood. Never send it the continuation.
+        let scoped = self.request.tool_scope().is_some();
+        if resume.is_some() && scoped {
+            // The initial preflight error can say nothing was sent. Do not
+            // chain that advice after a gateway has already run the turn.
+            conversation::require_context_support(
+                self.gateway_url,
+                self.request.context.as_ref(),
+                self.request.provider == "worker",
+            )
+            .await
+            .map_err(|_| {
+                anyhow::anyhow!(
+                    "hosted turn outcome unknown: could not verify tool restrictions on the replacement gateway. \
+                     Tools may already have run. Review your workspace and check the runtime version before continuing."
+                )
+            })?;
+        }
+        let enrollment = prepared.and_then(|p| p.sandbox);
+        let mut offline = prepared.is_some_and(|p| p.device_offline);
+        if let Some(native) = initial {
+            // Health checks and vault repair can outlive the worker attached
+            // by complete(). Only reconnect before delivery, to the same workspace.
+            let worker = native.execution;
+            anyhow::ensure!(
+                worker.generation() == native.generation,
+                "execution workspace changed before turn submission"
+            );
+            if !offline {
+                offline = preflight::device_error(
+                    worker.ensure_ready(self.gateway_url, self.grant).await,
+                    self.session_id,
+                    &self.request,
+                    enrollment.is_some(),
+                )?
+                .is_some();
+            }
+            anyhow::ensure!(
+                worker.generation() == native.generation,
+                "execution workspace changed before turn submission"
+            );
+            self.check_cancelled()?;
+        }
+        let kind = if resume.is_some() {
+            PostKind::Resume
+        } else if offline {
+            PostKind::WithoutDevice
+        } else {
+            PostKind::Initial
+        };
+        let (client, post, url) =
+            turn_post(self.gateway_url, self.session_id, kind, scoped, || {
+                enrollment?.authorization(initial?.grant_lifecycle?)
+            })?;
+        let mut post = post
             .header(jcode_serverless::gateway::TURN_ID_HEADER, self.turn_id)
             .header("x-jcode-client-os", std::env::consts::OS)
             .header("x-jcode-client-version", client_version_header())
             .header(jcode_serverless::gateway::STREAM_TURN_HEADER, "1")
             .header(SERVING_MODEL_HEADER, "1")
-            .header(
-                jcode_serverless::gateway::CAPABILITIES_HEADER,
-                "turns.v1,turns.recovery.v1",
-            )
+            .header(RESPONSE_USAGE_HEADER, "1")
+            .header(SESSION_API_COST_HEADER, "1")
             .header(GRANT_HEADER, self.grant);
         if self.native.is_some() {
             post = post.header("x-jcode-handoff", "v1");
@@ -261,22 +521,13 @@ impl Submission<'_> {
             );
         }
         self.check_cancelled()?;
-        if resume.is_none()
-            && let Some(native) = self.native
-        {
-            // Health checks and vault repair can outlive the worker attached
-            // by complete(). Only reconnect before delivery, to the same workspace.
-            let worker = native.execution;
-            anyhow::ensure!(
-                worker.generation() == native.generation,
-                "execution workspace changed before turn submission"
-            );
-            let sid = worker.ensure_ready(self.gateway_url, self.grant).await?;
-            anyhow::ensure!(
-                sid == self.session_id && worker.generation() == native.generation,
-                "execution workspace changed before turn submission"
-            );
-            self.check_cancelled()?;
+        anyhow::ensure!(
+            self.native
+                .is_none_or(|native| native.execution.generation() == native.generation),
+            "execution workspace changed before turn submission"
+        );
+        if let Some(input) = initial.and_then(|native| native.local_input) {
+            post = input.submit(post, self.turn_id)?;
         }
         // Interleaves must outlive the POST headers, including the SSE body.
         let response = self.receive(&client, post, &url, resume.is_some());
@@ -299,6 +550,7 @@ impl Submission<'_> {
         resumed: bool,
     ) -> Result<TurnOutcome> {
         let progress = self.native.map(|turn| turn.progress);
+        let local = self.native.and_then(|n| n.local_input).filter(|_| !resumed);
         // A receipt is issued only after a completed tool round. Its work
         // predates this leg's progress frames and must not be replayed.
         let mut observed = resumed;
@@ -326,7 +578,10 @@ impl Submission<'_> {
             send.await
         }
         .map_err(|error| {
-            if error.is_connect() && !observed {
+            if !observed && (error.is_connect() || error.is_builder()) {
+                if let Some(input) = local {
+                    input.rejected(self.turn_id, false);
+                }
                 anyhow::Error::new(error).context(format!("failed to connect to {url}"))
             } else {
                 anyhow::Error::new(error)
@@ -374,7 +629,23 @@ impl Submission<'_> {
                 .context("hosted turn outcome unknown: invalid turn response encoding")?;
             (status, body.to_owned())
         };
-        finish(&self.request, status, body, observed)
+        let refused = rejection(status, &body, observed);
+        if let Some(input) = local
+            && let Some(kind) = refused
+        {
+            input.rejected(self.turn_id, kind == Rejection::SyncRequired);
+        }
+        if status == StatusCode::CONFLICT && body.trim() == STALE_REVISION {
+            anyhow::bail!(
+                "hosted turn outcome unknown: {STALE_REVISION}. Your message was not resent."
+            );
+        }
+        let result = finish(&self.request, status, body, observed);
+        if local.is_some() && refused.is_none() {
+            return result
+                .map_err(|error| prevent_replay(error, "could not confirm original turn"));
+        }
+        result
     }
 
     async fn sync_missing_route(&self) {

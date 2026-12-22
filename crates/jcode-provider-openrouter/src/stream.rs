@@ -59,6 +59,7 @@ pub struct OpenRouterStream {
     provider_emitted: bool,
     /// Last actual upstream model, scoped to this stream attempt, not the requested alias.
     resolved_model: Option<String>,
+    service_tier: Option<String>,
     model: String,
     provider_pin: Arc<Mutex<Option<ProviderPin>>>,
     reasoning_buffer: String,
@@ -99,6 +100,7 @@ impl OpenRouterStream {
             tool_call_accumulators: std::collections::BTreeMap::new(),
             provider_emitted: false,
             resolved_model: None,
+            service_tier: None,
             model,
             provider_pin,
             reasoning_buffer: String::new(),
@@ -388,6 +390,19 @@ impl OpenRouterStream {
                 });
             }
 
+            if let Some(tier) = parsed
+                .get("service_tier")
+                .and_then(Value::as_str)
+                .filter(|tier| !tier.trim().is_empty() && *tier != "auto")
+                && self.service_tier.as_deref() != Some(tier)
+            {
+                self.service_tier = Some(tier.to_owned());
+                self.pending.push_back(StreamEvent::ServiceTier {
+                    tier: tier.to_owned(),
+                    requested: None,
+                });
+            }
+
             // Extract upstream provider info (only emit once)
             // OpenRouter returns "provider" field indicating which provider handled the request
             if !self.provider_emitted
@@ -548,7 +563,11 @@ impl OpenRouterStream {
                 .flatten()
                 .reduce(u64::max);
 
-                // Cache creation tokens (Anthropic-style, passed through for some providers)
+                // Cache creation tokens (Anthropic-style, passed through for some
+                // providers). These are aliases, not independent writes; take the
+                // max across aliases and across chunks of this response so a later
+                // chunk that omits them (or stubs them with 0) cannot erase a real
+                // counter from an earlier chunk.
                 let chunk_cache_creation = [
                     usage
                         .get("cache_creation_input_tokens")

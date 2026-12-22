@@ -428,44 +428,21 @@ impl Agent {
         true
     }
 
-    pub(super) fn effective_context_tokens_from_usage(
-        &self,
-        input_tokens: u64,
-        cache_read_input_tokens: Option<u64>,
-        cache_creation_input_tokens: Option<u64>,
-    ) -> u64 {
-        // Shared heuristic (jcode-compaction-core): keeps the compaction
-        // manager's observed-token feed consistent with the client-side
-        // context display.
-        crate::compaction::effective_context_tokens_from_usage(
-            self.provider.name(),
-            input_tokens,
-            cache_read_input_tokens,
-            cache_creation_input_tokens,
-        )
-    }
-
-    pub(super) fn update_compaction_usage_from_stream(
-        &mut self,
-        input_tokens: u64,
-        cache_read_input_tokens: Option<u64>,
-        cache_creation_input_tokens: Option<u64>,
-    ) {
-        if input_tokens == 0
-            || (!self.provider.uses_jcode_compaction() && self.provider.name() != "serverless")
-        {
-            return;
-        }
-        let observed = self.effective_context_tokens_from_usage(
-            input_tokens,
-            cache_read_input_tokens,
-            cache_creation_input_tokens,
-        );
+    /// The caller resolves the context with the same transport convention
+    /// used by token reports, before the active route can change.
+    pub(super) async fn update_compaction_usage_from_stream(&self, observed: Option<u64>) {
         let compaction = self.registry.compaction();
-        if let Ok(mut manager) = compaction.try_write() {
+        let mut manager = compaction.write().await;
+        if let Some(observed) = observed
+            && (self.provider.uses_jcode_compaction() || self.provider.name() == "serverless")
+        {
             manager.update_observed_input_tokens(observed);
-            manager.push_token_snapshot(observed);
-        };
+            if observed > 0 {
+                manager.push_token_snapshot(observed);
+            }
+        } else {
+            manager.clear_observed_input_tokens();
+        }
     }
 
     /// Push an embedding snapshot for the semantic compaction mode.

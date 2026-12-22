@@ -11,7 +11,7 @@ async fn receipt_fixture_accepts_lookup_after_abandoned_progress_connections() {
         let send = |endpoint: &'static str| async move {
             let mut client = TcpStream::connect(addr).await.unwrap();
             let request = format!(
-                "GET /v1/sessions/s/turns/t/{endpoint} HTTP/1.1\r\n{GRANT_HEADER}: grant\r\n{SERVING_MODEL_HEADER}: 1\r\n\r\n"
+                "GET /v1/sessions/s/turns/t/{endpoint} HTTP/1.1\r\n{GRANT_HEADER}: grant\r\n{SERVING_MODEL_HEADER}: 1\r\n{RESPONSE_USAGE_HEADER}: 1\r\n{SESSION_API_COST_HEADER}: 1\r\n\r\n"
             );
             client.write_all(request.as_bytes()).await.unwrap();
             client
@@ -107,10 +107,195 @@ pub(super) async fn accept_worker(
 }
 
 #[tokio::test]
+async fn tracked_desktop_agent_records_each_post_and_blocks_after_losing_the_result() -> Result<()>
+{
+    use crate::{agent::Agent, message::Role, session::Session, tool::Registry};
+    use jcode_env::EnvVarGuard;
+    use jcode_serverless::gateway::{CAP_NATIVE_CONTINUITY_V1, CAP_TURN_STREAM_V1};
+    let home = crate::auth::test_sandbox::AuthTestSandbox::new()?;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("http://{}", listener.local_addr()?);
+    let grant = "fixture:openai:4102444800.synthetic";
+    let _env = [
+        EnvVarGuard::set("JCODE_TEST_SESSION", "1"),
+        EnvVarGuard::set("JCODE_RUNTIME_DIR", home.root().join("runtime")),
+        EnvVarGuard::set(SERVERLESS_PROVIDER_ENV, "openai"),
+        EnvVarGuard::set(SERVERLESS_TENANT_ENV, "fixture"),
+        EnvVarGuard::set(SERVERLESS_GRANT_ENV, grant),
+        EnvVarGuard::set(SERVERLESS_URL_ENV, &url),
+        EnvVarGuard::remove(mobile_relay::READ_ONLY),
+        EnvVarGuard::remove("JCODE_MOBILE_EXECUTION"),
+    ];
+    let provider = Arc::new(ServerlessGatewayProvider {
+        inference: None,
+        gateway_url: url,
+        grant: grant.into(),
+        grant_lifecycle: None,
+        selection: std::sync::Mutex::new(exact_route::Selection::new("openai".into())),
+        serving: Default::default(),
+        interrupts: Default::default(),
+        execution: exec_worker::ExecutionWorker::new(home.root().to_owned()),
+    });
+    provider.set_model("openai-oauth@work:gpt-future")?;
+    let mut agent = Agent::new(provider, Registry::empty());
+    let sid = agent.session_id().to_owned();
+    let capabilities = json!({
+        "capabilities": ["turn_context.v1", "turns.cancel.v1", "exact_route.v1",
+            "turn_controls.v1", CAP_NATIVE_CONTINUITY_V1, CAP_TURN_STREAM_V1]
+    })
+    .to_string();
+    let gateway = async {
+        let mut turns = Vec::<String>::new();
+        for index in 0..3 {
+            let (mut worker, headers) = next_request(&listener).await;
+            assert!(headers.starts_with(&format!("POST /v1/sessions/{sid}/worker ")));
+            assert_eq!(header(&headers, GRANT_HEADER), grant);
+            worker
+                .get_mut()
+                .write_all(
+                    concat!(
+                        "HTTP/1.1 101 Switching Protocols\r\n",
+                        "Upgrade: jcode-exec-worker\r\nConnection: Upgrade\r\n\r\n"
+                    )
+                    .as_bytes(),
+                )
+                .await?;
+            let (mut health, headers) = next_request(&listener).await;
+            assert!(headers.starts_with("GET /health "));
+            reply(&mut health, "application/json", &capabilities).await;
+            let (mut socket, headers) = next_request(&listener).await;
+            assert!(headers.starts_with(&format!("POST /v1/sessions/{sid}/turn ")));
+            assert_eq!(header(&headers, GRANT_HEADER), grant);
+            assert!(!headers.contains(SUPERSEDE_STALE_TURN_HEADER));
+            assert!(!headers.to_ascii_lowercase().contains("x-jcode-resume:"));
+            let turn = header(&headers, TURN_ID_HEADER).to_owned();
+            assert!(!turns.contains(&turn));
+            if let Some(previous) = turns.last() {
+                assert_eq!(header(&headers, "x-jcode-continuity-revision"), previous);
+            } else {
+                assert!(
+                    !headers
+                        .to_ascii_lowercase()
+                        .contains("x-jcode-continuity-revision:")
+                );
+            }
+            turns.push(turn);
+            let mut body = vec![0; header(&headers, "content-length").parse()?];
+            socket.read_exact(&mut body).await?;
+            assert_eq!(
+                serde_json::from_slice::<serde_json::Value>(&body)?["prompt"],
+                format!("prompt {index}")
+            );
+            assert!(continuity::admit(&Session::load(&sid)?, "serverless").is_err());
+            if index < 2 {
+                reply(
+                    &mut socket,
+                    "application/json",
+                    r#"{"response":"same answer"}"#,
+                )
+                .await;
+            }
+            // Last POST was fully read, but the client gets no receipt.
+        }
+        Ok::<_, anyhow::Error>(turns)
+    };
+    let desktop = async {
+        agent.run_once_capture("prompt 0").await?;
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        agent
+            .run_once_streaming_mpsc("prompt 1", vec![], None, tx.clone())
+            .await?;
+        assert!(
+            agent
+                .run_once_streaming_mpsc("prompt 2", vec![], None, tx)
+                .await
+                .is_err()
+        );
+        assert!(
+            agent.claim_server_turn().is_err(),
+            "an unconfirmed request cannot be overwritten"
+        );
+        Ok::<_, anyhow::Error>(())
+    };
+    let (turns, ()) = tokio::time::timeout(Duration::from_secs(15), async {
+        tokio::try_join!(gateway, desktop)
+    })
+    .await??;
+    let mut saved = Session::load(&sid)?;
+    let chat: Vec<_> = saved
+        .messages
+        .iter()
+        .filter(|m| !m.has_context_display_role())
+        .collect();
+    assert_eq!(
+        chat.iter().map(|m| m.content_preview()).collect::<Vec<_>>(),
+        [
+            "prompt 0",
+            "same answer",
+            "prompt 1",
+            "same answer",
+            "prompt 2"
+        ]
+    );
+    for (index, turn) in turns.iter().take(2).enumerate() {
+        assert_eq!(chat[2 * index + 1].role, Role::Assistant);
+        assert_eq!(
+            chat[2 * index + 1].id,
+            format!("message_hosted_{turn}_reply")
+        );
+    }
+    let before = saved.messages.len();
+    let mut recovery = continuity::Recovery::open(&saved, "serverless")?.expect("tracked session");
+    let receipt = async {
+        // next_request only recognizes POST and health. The very next request
+        // after losing the response must instead be the read-only lookup.
+        let mut socket = BufReader::new(listener.accept().await?.0);
+        let mut headers = String::new();
+        while !headers.ends_with("\r\n\r\n") {
+            assert_ne!(socket.read_line(&mut headers).await?, 0);
+        }
+        assert!(headers.starts_with(&format!("GET /v1/sessions/{sid}/continuity ")));
+        assert_eq!(header(&headers, GRANT_HEADER), grant);
+        let committed = turns
+            .iter()
+            .enumerate()
+            .map(|(i, turn)| {
+                json!({
+                    "turn_id": turn, "mobile": false,
+                    "prompt": format!("prompt {i}"), "response": "same answer"
+                })
+            })
+            .collect::<Vec<_>>();
+        let body = json!({
+            "tenant_id": "fixture", "session_id": sid, "state": "ready",
+            "revision": turns.last(), "committed": committed
+        });
+        reply(&mut socket, "application/json", &body.to_string()).await;
+        Ok::<_, anyhow::Error>(())
+    };
+    let ((), check) = tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::try_join!(receipt, recovery.check())
+    })
+    .await??;
+    assert!(recovery.apply(&mut saved, check)?.changed);
+    drop(recovery);
+    let reopened = Session::load(&sid)?;
+    assert_eq!(reopened.messages.len(), before + 1);
+    assert_eq!(
+        reopened.messages[before].id,
+        format!("message_hosted_{}_reply", turns[2])
+    );
+    assert!(continuity::admit(&reopened, "serverless")?.is_some());
+    Ok(())
+}
+
+#[tokio::test]
 async fn live_account_updates_daemon_before_end_without_repinning_oauth() -> Result<()> {
     use crate::{agent::Agent, message::Role, protocol::ServerEvent, tool::Registry};
     use jcode_provider_core::ResolvedCredential;
     let sandbox = crate::auth::test_sandbox::AuthTestSandbox::new()?;
+    // The legacy fixture below has a bare test grant, not a desktop tenant.
+    let _provider = jcode_env::EnvVarGuard::remove(SERVERLESS_PROVIDER_ENV);
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let provider = Arc::new(ServerlessGatewayProvider {
         inference: None,
@@ -143,6 +328,8 @@ async fn live_account_updates_daemon_before_end_without_repinning_oauth() -> Res
         socket.read_exact(&mut body).await?;
         let request: serde_json::Value = serde_json::from_slice(&body)?;
         assert_eq!(header(&headers, SERVING_MODEL_HEADER), "1");
+        assert_eq!(header(&headers, RESPONSE_USAGE_HEADER), "1");
+        assert_eq!(header(&headers, SESSION_API_COST_HEADER), "1");
         assert_eq!(request["context"]["route"]["model"], "gpt-future");
         assert_eq!(
             request["context"]["route"]["api_method"],
@@ -158,8 +345,11 @@ async fn live_account_updates_daemon_before_end_without_repinning_oauth() -> Res
             (1, "openai:work", ResolvedCredential::Oauth, Some("work")),
             (2, "openai-api", ResolvedCredential::ApiKey, None),
         ] {
-            let frame = json!({"type":"progress", "seq":seq, "served_account":key,
-                "served_model":"gpt-actual-2099"});
+            let mut frame = json!({"type":"progress", "seq":seq, "served_account":key,
+                "served_model":"gpt-actual-2099", "input_tokens":2048, "output_tokens":550});
+            if credential == ResolvedCredential::ApiKey {
+                frame["session_api_cost"] = json!({"nanos":"12345","partial":true});
+            }
             socket
                 .get_mut()
                 .write_all(format!("data: {frame}\n\n").as_bytes())
@@ -203,11 +393,21 @@ async fn live_account_updates_daemon_before_end_without_repinning_oauth() -> Res
                     assert_eq!(family, "openai");
                     assert_eq!(model, "gpt-actual-2099");
                     assert_eq!(provider.serving_model().as_deref(), Some(model.as_str()));
+                    assert_eq!(
+                        provider.session_api_cost(&session),
+                        (credential == ResolvedCredential::ApiKey).then_some(SessionApiCost {
+                            nanos: 12345,
+                            partial: true
+                        })
+                    );
                     break;
                 }
             }
         }
-        let body = json!({"response":"ok", "served_account":"openai-api", "served_model":"gpt-actual-2099"}).to_string();
+        let body = json!({"response":"ok", "served_account":"openai-api", "served_model":"gpt-actual-2099",
+            "session_api_cost":{"nanos":"33333","partial":false},
+            "response_usage":{"input_tokens":100,"output_tokens":7,"cache_read_input_tokens":80,
+            "cache_creation_input_tokens":5,"input_includes_cache":true}}).to_string();
         let end = json!({"type":"end", "status":"200 OK", "body":body});
         socket
             .get_mut()
@@ -222,9 +422,51 @@ async fn live_account_updates_daemon_before_end_without_repinning_oauth() -> Res
         )
     })
     .await??;
+    let mut reports = vec![];
     while let Ok(event) = rx.try_recv() {
         assert!(!matches!(event, ServerEvent::ModelChanged { .. }));
+        if let ServerEvent::TokenUsage {
+            input,
+            output,
+            response_only,
+            prompt_tokens,
+            cache_read_input,
+            cache_creation_input,
+            pricing,
+            ..
+        } = event
+        {
+            assert!(response_only);
+            reports.push((
+                input,
+                output,
+                prompt_tokens,
+                cache_read_input,
+                cache_creation_input,
+                pricing,
+            ));
+        }
     }
+    assert_eq!(reports, [(100, 7, Some(100), Some(80), Some(5), None)]);
+    let stored = crate::session::Session::load(&session)?.token_usage_totals();
+    assert!(stored.partial);
+    assert_eq!(stored.prompt_tokens(), None);
+    assert_eq!(stored.observed_prompt_tokens(), Some(100));
+    assert!(
+        agent
+            .get_history()
+            .iter()
+            .all(|row| row.response_stats.is_none())
+    );
+    assert_eq!(stored.output_tokens, 7);
+    assert_eq!(stored.metered_cost_nanos, None);
+    assert_eq!(
+        provider.session_api_cost(&session),
+        Some(SessionApiCost {
+            nanos: 33333,
+            partial: false
+        })
+    );
     assert_eq!(
         provider.active_resolved_credential(),
         Some(ResolvedCredential::ApiKey)
@@ -245,6 +487,10 @@ async fn live_account_updates_daemon_before_end_without_repinning_oauth() -> Res
 
 #[tokio::test]
 async fn silent_stream_recovers_same_worker_and_emits_each_delta_once() {
+    // This fixture models an unscoped turn on a pre-tool_scope gateway.
+    // A developer's tool policy would reject it before the simulated stream stall.
+    let home = crate::auth::test_sandbox::AuthTestSandbox::new().unwrap();
+    crate::config::invalidate_config_cache();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let provider = ServerlessGatewayProvider {
         inference: None,
@@ -254,7 +500,7 @@ async fn silent_stream_recovers_same_worker_and_emits_each_delta_once() {
         selection: std::sync::Mutex::new(exact_route::Selection::new("anthropic".into())),
         serving: Default::default(),
         interrupts: Default::default(),
-        execution: exec_worker::ExecutionWorker::new(std::env::current_dir().unwrap()),
+        execution: exec_worker::ExecutionWorker::new(home.root().to_owned()),
     };
     let session = "pending-reconnect";
     provider.set_session_id(session);
@@ -279,11 +525,12 @@ async fn silent_stream_recovers_same_worker_and_emits_each_delta_once() {
         drop(worker);
         stream.get_mut().write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nX-Jcode-Turn-Result: v1\r\n\r\ndata: {\"type\":\"progress\",\"text\":\"hel\"}\n\n").await.unwrap();
         let mut lookup = next_lookup(&listener, session, id).await;
-        let body = r#"{"seq":2,"text":"hello","served_model":"claude-snapshot"}"#;
+        let body = r#"{"seq":2,"text":"hello","served_model":"claude-snapshot","input_tokens":5000,"output_tokens":3500,"session_api_cost":{"nanos":"123"}}"#;
         lookup.get_mut().write_all(format!("HTTP/1.1 202 Accepted\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
         let _replacement = accept_worker(&listener, session, &env).await;
         let mut last = next_lookup(&listener, session, id).await;
-        let result = json!({"session_id":session,"turn_id":id,"response":"hello!","served_model":"claude-snapshot"});
+        let result = json!({"session_id":session,"turn_id":id,"response":"hello!","served_model":"claude-snapshot",
+            "session_api_cost":{"nanos":"456","partial":true}});
         reply(&mut last, "application/json", &result.to_string()).await;
     };
     let client = async {
@@ -311,8 +558,18 @@ async fn silent_stream_recovers_same_worker_and_emits_each_delta_once() {
                         "pending snapshot precedes the recovered suffix"
                     );
                     models.push(model);
+                    assert_eq!(
+                        provider.session_api_cost(session),
+                        Some(SessionApiCost {
+                            nanos: 123,
+                            partial: false
+                        })
+                    );
                 }
                 StreamEvent::RetryRollback { .. } => panic!("attempt was replayed"),
+                StreamEvent::TokenUsage { .. } | StreamEvent::InputIncludesCache(_) => {
+                    panic!("legacy pending estimates settled")
+                }
                 _ => {}
             }
         }
@@ -321,6 +578,13 @@ async fn silent_stream_recovers_same_worker_and_emits_each_delta_once() {
         assert_eq!(provider.serving_provider().as_deref(), Some("anthropic"));
         assert_eq!(provider.serving_model().as_deref(), Some("claude-snapshot"));
         assert_eq!(provider.serving_account_key(), None);
+        assert_eq!(
+            provider.session_api_cost(session),
+            Some(SessionApiCost {
+                nanos: 456,
+                partial: true
+            })
+        );
         assert!(details.iter().any(|d| d.contains("without resending")));
         assert!(details.iter().any(|d| d.contains("Reconnected")));
     };
@@ -329,4 +593,109 @@ async fn silent_stream_recovers_same_worker_and_emits_each_delta_once() {
     })
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn lost_stream_renews_only_the_original_result_grant() -> Result<()> {
+    let home = crate::auth::test_sandbox::AuthTestSandbox::new()?;
+    let _key = jcode_env::EnvVarGuard::set("JCODE_API_KEY", "synthetic-receipt-key");
+    for (tenant, denied) in [("tenant", false), ("other", false), ("tenant", true)] {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let gateway = format!("http://{}", listener.local_addr()?);
+        let client = build_client(&gateway, None)?;
+        let session = "receipt-expiry";
+        let id = uuid::Uuid::new_v4().to_string();
+        // The grant was valid at submission, but expired while the tool ran.
+        let expired = "tenant:worker:1.signature";
+        let fresh = format!("{tenant}:worker:{}.signature", now_unix_s() + 3600);
+        let lifecycle = credential_lifecycle::GrantLifecycle::new(
+            gateway.clone(),
+            expired.into(),
+            "worker".into(),
+            "tenant".into(),
+        );
+        let execution = exec_worker::ExecutionWorker::new(home.root().to_owned());
+        execution.set_session_id(session);
+        let (progress, _events) = live_relay::progress_channel();
+        let native = NativeTurn {
+            local_input: None,
+            execution: &execution,
+            generation: execution.generation(),
+            grant_lifecycle: Some(&lifecycle),
+            progress: &progress,
+            interleaves: None,
+        };
+        let submission = Submission {
+            gateway_url: &gateway,
+            session_id: session,
+            grant: expired,
+            turn_id: &id,
+            request: TurnRequest {
+                plan_title: None,
+                provider: "worker".into(),
+                prompt: "never replay".into(),
+                context: None,
+            },
+            native: Some(&native),
+            progress_mode: conversation::ProgressMode::Stream,
+            vault_sync: Default::default(),
+            supersede_stale: None,
+            cancel: cancellation::register(
+                &client,
+                &gateway,
+                session,
+                expired,
+                &id,
+                Some((&lifecycle, "worker")),
+            ),
+        };
+        let server = async {
+            let (mut socket, headers) = next_request(&listener).await;
+            assert!(headers.starts_with("POST /v1/auth/exchange "));
+            let mut body = vec![0; header(&headers, "content-length").parse().unwrap()];
+            socket.read_exact(&mut body).await.unwrap();
+            let exchange: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(exchange["account_token"], "synthetic-receipt-key");
+            assert_eq!(exchange["provider"], "worker");
+            assert_eq!(exchange["credentials"], json!({}));
+            assert!(exchange.get("routing").is_none() && exchange.get("prompt").is_none());
+            let response =
+                json!({"tenant_id":tenant,"provider":"worker","grant":fresh,"expires_in":3600});
+            reply(&mut socket, "application/json", &response.to_string()).await;
+            if tenant == "other" {
+                return;
+            }
+            let mut socket = BufReader::new(listener.accept().await.unwrap().0);
+            let mut headers = String::new();
+            while !headers.ends_with("\r\n\r\n") {
+                assert!(socket.read_line(&mut headers).await.unwrap() > 0);
+            }
+            assert!(headers.starts_with(&format!("GET /v1/sessions/{session}/turns/{id}/result ")));
+            assert_eq!(header(&headers, GRANT_HEADER), fresh);
+            if denied {
+                let denial = b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n";
+                socket.get_mut().write_all(denial).await.unwrap();
+                return;
+            }
+            let result = json!({"session_id":session,"turn_id":id,"response":"finished once"});
+            reply(&mut socket, "application/json", &result.to_string()).await;
+        };
+        let ((), result) = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(server, submission.lookup_result(&client, None))
+        })
+        .await?;
+        if tenant == "tenant" && !denied {
+            assert!(matches!(result?, TurnOutcome::Finished(r) if r.response == "finished once"));
+        } else {
+            let err = result
+                .err()
+                .expect("must stop on identity change or access denial");
+            assert!(!format!("{err:#}").contains("signature"));
+            if denied {
+                assert!(err.to_string().contains("access expired or was denied"));
+            }
+            assert_unknown(err);
+        }
+    }
+    Ok(())
 }

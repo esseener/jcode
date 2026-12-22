@@ -3,6 +3,9 @@
 use super::*;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+#[path = "turns/worker_rejection_tests.rs"]
+mod worker_rejection_tests;
+
 fn context(root: &std::path::Path) -> TenantContext {
     TenantContext::remote(
         TenantId::remote("test-tenant").unwrap(),
@@ -70,6 +73,7 @@ fn checkpoint() -> TurnCheckpoint {
         in_flight: true,
         pending_turn_id: Some("original-turn".into()),
         pending_dispatch: Some(uuid::Uuid::new_v4().to_string()),
+        continuity: None,
         updated_at_unix_s: 1,
     }
 }
@@ -100,6 +104,79 @@ fn transcript_loading_only_defaults_when_the_file_is_missing() {
     std::fs::remove_file(ctx.store().resolve("sessions/session.json").unwrap()).unwrap();
     std::fs::create_dir(ctx.store().resolve("sessions/session.json").unwrap()).unwrap();
     assert!(load_transcript(&ctx, "session").is_err());
+}
+
+#[test]
+fn positional_session_upload_cannot_supply_a_response_receipt() {
+    let root = tempfile::tempdir().unwrap();
+    let ctx = context(root.path());
+    let data = br#"[[{"prompt":"old","response":"reply"}],"t",null,"native",null,null,{"input_tokens":999},null,{"nanos":"999","partial":false}]"#;
+    ctx.store()
+        .write_scoped("sessions/session.json", data)
+        .unwrap();
+    let transcript = load_transcript(&ctx, "session").unwrap();
+    assert_eq!(transcript.last_response_usage, None);
+    assert_eq!(transcript.last_session_api_cost, None);
+    assert!(
+        serde_json::from_str::<StoredTranscript>(
+            r#"{"turns":[],"last_response_usage":[1,2,3,4,true]}"#
+        )
+        .is_err()
+    );
+}
+
+#[tokio::test]
+async fn boot_recovery_includes_failed_api_attempts_but_preserves_exact_reply_receipts() {
+    use jcode_provider_core::SessionApiCost;
+    let root = tempfile::tempdir().unwrap();
+    let ctx = context(root.path());
+    ctx.store()
+        .write_scoped(
+            "sessions/session.json",
+            br#"{"turns":[{"prompt":"old","response":"legacy"}]}"#,
+        )
+        .unwrap();
+    let metrics = recovery_metrics(root.path());
+    for (id, nanos, failed, expected_id, expected) in [
+        ("first", 10, false, "first", 10),
+        ("error", 20, true, "first", 10),
+        ("oauth", 0, false, "oauth", 30),
+    ] {
+        let mut cp = checkpoint();
+        cp.pending_turn_id = Some(id.into());
+        store_checkpoint(&ctx, &cp).unwrap();
+        let executor: TurnExecutor = Arc::new(move |_, _, _| {
+            Box::pin(async move {
+                live_api_cost_reporter().unwrap()(SessionApiCost {
+                    nanos,
+                    partial: false,
+                });
+                anyhow::ensure!(!failed, "failed after inference");
+                Ok(TurnResult {
+                    usage: None,
+                    served_account: None,
+                    context: None,
+                    response: "ok".into(),
+                })
+            })
+        });
+        let result = resume_checkpoint(ctx.clone(), cp.clone(), &executor, None, &metrics).await;
+        assert_eq!(result.is_err(), failed);
+        let saved = load_transcript(&ctx, "session").unwrap();
+        assert_eq!(saved.last_turn_id.as_deref(), Some(expected_id));
+        assert_eq!(
+            saved.last_session_api_cost,
+            Some(SessionApiCost {
+                nanos: expected,
+                partial: true
+            })
+        );
+        assert!(
+            resume_checkpoint(ctx.clone(), cp, &executor, None, &metrics)
+                .await
+                .is_err()
+        );
+    }
 }
 
 #[tokio::test]
@@ -175,22 +252,54 @@ async fn recovery_refuses_to_overwrite_a_corrupt_transcript_or_execute_again() {
     );
 }
 
+#[test]
+fn rolling_preflight_error_tracks_only_a_known_session_without_admission() {
+    let root = tempfile::tempdir().unwrap();
+    let ctx = context(root.path());
+    let metrics = recovery_metrics(root.path());
+    let errors = TurnErrorSink::new(&ctx, "session", &metrics);
+    errors.record("429 Too Many Requests", "rejected");
+    assert!(
+        !ctx.store()
+            .resolve("handoffs/session.lock")
+            .unwrap()
+            .exists()
+    );
+    assert!(!root.path().join("gateway-session-usage").exists());
+    let mut owner = super::super::session_usage::UsageRecords::load(root.path());
+    owner.submitted("test-tenant", "session", "original", None, None, None);
+    errors.record("429 Too Many Requests", "rejected");
+    let rows = metrics.lock().unwrap().session_usage.snapshot(true);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        rows[0].last_error.as_ref().unwrap().message,
+        "429: rejected"
+    );
+    assert_eq!(rows[0].prompt_count, Some(1));
+    assert_eq!(rows[0].last_prompt.as_deref(), Some("original"));
+    assert!(
+        metrics.lock().unwrap().session_usage.snapshot(false)[0]
+            .last_error
+            .is_none()
+    );
+}
+
 #[tokio::test]
 async fn recovery_clears_checkpoint_only_after_appending_the_result() {
     let root = tempfile::tempdir().unwrap();
     let ctx = context(root.path());
+    let metrics = recovery_metrics(root.path());
     let cp = checkpoint();
     store_checkpoint(&ctx, &cp).unwrap();
+    let mut owner = super::super::session_usage::UsageRecords::load(root.path());
+    owner.submitted("test-tenant", "session", &cp.prompt, None, None, None);
     let executor = successful_executor(Arc::new(AtomicUsize::new(0)));
-    resume_checkpoint(
-        ctx.clone(),
-        cp,
-        &executor,
-        None,
-        &recovery_metrics(root.path()),
-    )
-    .await
-    .unwrap();
+    resume_checkpoint(ctx.clone(), cp, &executor, None, &metrics)
+        .await
+        .unwrap();
+    let rows = metrics.lock().unwrap().session_usage.snapshot(true);
+    assert_eq!(rows[0].prompt_count, Some(1));
+    assert_eq!(rows[0].provider.as_deref(), Some("anthropic"));
     assert!(scan_inflight_checkpoints(root.path()).is_empty());
     let saved = load_transcript(&ctx, "session").unwrap();
     assert_eq!(saved.turns.len(), 1);
@@ -302,7 +411,7 @@ async fn boot_dispatch_requires_the_current_unclaimed_queue_entry_and_lease() {
     assert_eq!(calls.load(Ordering::SeqCst), 0);
     assert_eq!(scan_inflight_checkpoints(root.path()).len(), 1);
     // Simulate a crash immediately after permission to execute was consumed.
-    seal_dispatch(&ctx, &cp, true).unwrap();
+    seal_dispatch(&ctx, &cp, Outcome::Executing).unwrap();
     assert!(scan_inflight_checkpoints(root.path()).is_empty());
     assert!(
         resume_checkpoint(ctx, cp, &executor, None, &recovery_metrics(root.path()))
@@ -358,7 +467,9 @@ async fn admitted_turn(
             None,
             stream_events,
             true,
+            false,
             Default::default(),
+            None,
             task_metrics,
         )
         .await
@@ -649,6 +760,7 @@ async fn plain_receipt_persists_only_safe_native_models_and_clears_stale_metadat
                     context: None,
                     served_account: Some("claude:work".into()),
                     usage: Some(TurnUsage {
+                        response_usage: None,
                         model: model.into(),
                         tokens: None,
                         input_tokens: None,
@@ -716,6 +828,7 @@ async fn late_vault_conflicts_preserve_completed_tools_and_do_not_masquerade_as_
     for streaming in [false, true] {
         for fault in [
             VaultRouteError::Missing,
+            VaultRouteError::RenewalUnavailable,
             VaultRouteError::Exhausted,
             VaultRouteError::CoolingDown,
             VaultRouteError::PoolUnavailable,
@@ -976,7 +1089,7 @@ async fn lease_rejects_foreign_receipts_without_consuming_even_expired_state() {
         .publish("turn", &request, &body, secret.clone(), None)
         .await
         .unwrap();
-    let resume = Some((token.as_str(), body.as_slice()));
+    let resume = Some((token.as_str(), body.as_slice(), None));
     let path = "handoffs/shared.json";
     let bytes = a.store().read_scoped(path).unwrap();
     b.store().replace_scoped(path, &bytes).unwrap();
@@ -1036,9 +1149,17 @@ async fn result_lookup_only_returns_the_exact_committed_turn() {
             .await
             .unwrap();
         let (mut server, _) = listener.accept().await.unwrap();
-        handle_result(&mut server, &ctx, "GET", session, id, false, &metrics)
-            .await
-            .unwrap();
+        handle_result(
+            &mut server,
+            &ctx,
+            "GET",
+            session,
+            id,
+            Default::default(),
+            &metrics,
+        )
+        .await
+        .unwrap();
         drop(server);
         let mut wire = String::new();
         client.read_to_string(&mut wire).await.unwrap();

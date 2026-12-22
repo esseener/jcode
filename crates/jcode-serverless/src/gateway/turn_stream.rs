@@ -25,7 +25,9 @@ pub(super) struct Emitter {
     sent_text: usize,
     sent_events: usize,
     tokens: (Option<u64>, Option<u64>),
+    session_api_cost: Option<jcode_provider_core::SessionApiCost>,
     execution_machine: Option<String>,
+    environments: Option<Vec<jcode_provider_core::ExecutionEnvironment>>,
     worker_live: BTreeMap<String, jcode_protocol::SwarmLiveStatus>,
     sent_vault_sync: bool,
     sent_commit: bool,
@@ -43,7 +45,9 @@ impl Emitter {
             sent_text: 0,
             sent_events: 0,
             tokens: (None, None),
+            session_api_cost: None,
             execution_machine: None,
+            environments: None,
             worker_live: BTreeMap::new(),
             sent_vault_sync: false,
             sent_commit: false,
@@ -108,12 +112,14 @@ impl Emitter {
             delta,
             events,
             tokens,
+            session_api_cost,
             workers_changed,
             sync,
             committed,
             preview,
             mut identities,
             machine_changed,
+            environments_changed,
         ) = {
             let mut p = self.progress.snapshot();
             if p.seq == self.seq {
@@ -134,6 +140,10 @@ impl Emitter {
             }
             let sync = p.vault_sync_requested && !self.sent_vault_sync;
             let identities = std::mem::take(p.serving_updates.pending.get_or_insert_default());
+            let environments_changed = self.environments != p.execution_environments;
+            if environments_changed {
+                self.environments.clone_from(&p.execution_environments);
+            }
             let machine_changed = self.execution_machine != p.execution_machine;
             if machine_changed {
                 self.execution_machine.clone_from(&p.execution_machine);
@@ -142,24 +152,30 @@ impl Emitter {
                 delta,
                 events,
                 (p.input_tokens, p.output_tokens),
+                p.session_api_cost,
                 changed,
                 sync,
                 p.committed && !self.sent_commit,
                 p.silent_video_preview && !self.sent_preview,
                 identities,
                 machine_changed,
+                environments_changed,
             )
         };
         let tokens_changed = tokens != self.tokens;
+        let changed_cost = session_api_cost.filter(|_| self.session_api_cost != session_api_cost);
+        self.session_api_cost = session_api_cost;
         if delta.is_empty()
             && events.is_empty()
             && !tokens_changed
+            && changed_cost.is_none()
             && !workers_changed
             && !sync
             && !committed
             && !preview
             && identities.is_empty()
             && !machine_changed
+            && !environments_changed
         {
             return false;
         }
@@ -180,6 +196,14 @@ impl Emitter {
             serde_json::json!({})
         };
         event["type"] = "progress".into();
+        if let Some(cost) = changed_cost {
+            event["session_api_cost"] = serde_json::json!(cost);
+            event["seq"] = self.seq.into();
+        }
+        if environments_changed {
+            event["execution_environments"] = serde_json::json!(&self.environments);
+            event["seq"] = self.seq.into();
+        }
         if machine_changed {
             event["execution_machine"] = serde_json::json!(&self.execution_machine);
             event["seq"] = self.seq.into();
@@ -225,7 +249,7 @@ impl Emitter {
         }
         if stream.write_all(bytes).await.is_err() || stream.flush().await.is_err() {
             self.dead = true;
-            self.progress.snapshot().delivery_lost = true;
+            self.progress.response_failed();
         }
     }
 }
@@ -354,6 +378,8 @@ mod tests {
 
     #[tokio::test]
     async fn failed_stream_write_marks_only_local_delivery_state() {
+        use crate::gateway::LiveTurnProgress;
+        use std::sync::atomic::{AtomicUsize, Ordering};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let _reader = TcpStream::connect(listener.local_addr().unwrap())
             .await
@@ -361,8 +387,19 @@ mod tests {
         let (mut stream, _) = listener.accept().await.unwrap();
         let p = Arc::new(LiveProgress::default());
         let mut emitter = Emitter::new(p.clone());
+        let losses = Arc::new(AtomicUsize::new(0));
+        with_live_progress(p.clone(), async {
+            let lost = losses.clone();
+            LiveTurnProgress::on_delivery_loss(move || {
+                lost.fetch_add(1, Ordering::SeqCst);
+            });
+        })
+        .await;
+        assert_eq!(losses.load(Ordering::SeqCst), 0);
         stream.shutdown().await.unwrap();
         emitter.write(&mut stream, b": keepalive\n\n").await;
+        emitter.write(&mut stream, b": keepalive\n\n").await;
+        assert_eq!(losses.load(Ordering::SeqCst), 1);
         let progress = p.snapshot();
         assert!(progress.delivery_lost);
         assert!(!progress.observed_work());
@@ -370,6 +407,23 @@ mod tests {
             serde_json::to_value(&*progress).unwrap(),
             serde_json::json!({"seq": 0})
         );
+    }
+
+    #[tokio::test]
+    async fn failed_initial_flush_is_visible_to_a_late_executor() {
+        let p = Arc::new(LiveProgress::default());
+        p.response_failed();
+        let progress = Arc::downgrade(&p);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        with_live_progress(p.clone(), async {
+            crate::gateway::LiveTurnProgress::on_delivery_loss(move || {
+                let lost = progress.upgrade().unwrap().snapshot().delivery_lost;
+                tx.send(lost).unwrap();
+            });
+        })
+        .await;
+        assert!(rx.try_recv().unwrap());
+        assert!(!p.snapshot().observed_work());
     }
 
     #[tokio::test]

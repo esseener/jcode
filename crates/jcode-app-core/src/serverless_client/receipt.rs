@@ -1,7 +1,8 @@
 //! A lost event stream is not a failed turn. Read the original result only.
 use super::{
-    FinishedTurn, GRANT_HEADER, LiveTurnProgress, Progress, ProgressSender, SERVING_MODEL_HEADER,
-    Submission, TurnOutcome,
+    FinishedTurn, GRANT_HEADER, LiveTurnProgress, Progress, ProgressSender, RESPONSE_USAGE_HEADER,
+    ResponseUsage, SERVING_MODEL_HEADER, SESSION_API_COST_HEADER, SessionApiCost, Submission,
+    TurnOutcome,
 };
 use crate::message::ConnectionPhase;
 use crate::network_retry::{NetworkRecoveryOutcome, NetworkRecoveryTracker};
@@ -25,6 +26,12 @@ struct Receipt {
     response: String,
     served_account: Option<String>,
     served_model: Option<String>,
+    response_usage: Option<ResponseUsage>,
+    #[serde(
+        default,
+        deserialize_with = "jcode_provider_core::deserialize_session_api_cost"
+    )]
+    session_api_cost: Option<SessionApiCost>,
 }
 
 enum Lookup {
@@ -32,8 +39,34 @@ enum Lookup {
     Finished(Receipt),
 }
 
-async fn read_result(request: reqwest::RequestBuilder) -> Result<Lookup> {
+pub(in crate::serverless_client) fn exact_reply(
+    bytes: &[u8],
+    session: &str,
+    turn: &str,
+) -> Result<String> {
+    ensure!(
+        bytes.trim_ascii_start().starts_with(b"{"),
+        "expected a result object"
+    );
+    let receipt: Receipt = serde_json::from_slice(bytes)?;
+    ensure!(
+        receipt.session_id == session && receipt.turn_id == turn,
+        "receipt does not match the original turn"
+    );
+    Ok(receipt.response)
+}
+
+async fn read_result(turn: &Submission<'_>, request: reqwest::RequestBuilder) -> Result<Lookup> {
+    // A long tool call or network outage can outlast the submission grant.
+    // Renew only the GET via the original tenant and provider's read-only
+    // exchange. The reverse socket stays pinned to its original attachment.
+    let grant = match turn.native.and_then(|native| native.grant_lifecycle) {
+        Some(lifecycle) => lifecycle.grant(&turn.request.provider).await?,
+        None => turn.grant.to_owned(),
+    };
+    turn.check_cancelled()?;
     let response = request
+        .header(GRANT_HEADER, grant)
         .timeout(REQUEST_TIMEOUT)
         .send()
         .await?
@@ -57,12 +90,24 @@ async fn read_result(request: reqwest::RequestBuilder) -> Result<Lookup> {
     }
 }
 
+fn lookup_transport_failure(error: &anyhow::Error) -> bool {
+    if let Some(http) = error.downcast_ref::<reqwest::Error>() {
+        return !http.is_builder() && http.status().is_none();
+    }
+    // The grant cache retains only this typed signal for offline renewal.
+    error
+        .downcast_ref::<std::io::Error>()
+        .is_some_and(|io| io.kind() == std::io::ErrorKind::NotConnected)
+}
+
 fn retryable_get(error: &anyhow::Error) -> bool {
     // Only failures of this read are safe to retry, including a severed body.
     // A protocol or identity mismatch is not a transient delivery failure.
-    error.downcast_ref::<reqwest::Error>().is_some_and(|e| {
-        !e.is_builder() && e.status().is_none_or(|status| status.is_server_error())
-    })
+    lookup_transport_failure(error)
+        || error
+            .downcast_ref::<reqwest::Error>()
+            .and_then(reqwest::Error::status)
+            .is_some_and(|status| status.is_server_error())
 }
 
 async fn notify(progress: Option<&ProgressSender>, phase: ConnectionPhase, detail: &'static str) {
@@ -149,6 +194,8 @@ impl Submission<'_> {
             response: receipt.response,
             served_account: receipt.served_account,
             served_model: receipt.served_model,
+            response_usage: receipt.response_usage,
+            session_api_cost: receipt.session_api_cost,
         }))
     }
 
@@ -169,10 +216,12 @@ impl Submission<'_> {
         loop {
             self.check_cancelled()?;
             let result = read_result(
+                self,
                 client
                     .get(&url)
-                    .header(GRANT_HEADER, self.grant)
-                    .header(SERVING_MODEL_HEADER, "1"),
+                    .header(SERVING_MODEL_HEADER, "1")
+                    .header(SESSION_API_COST_HEADER, "1")
+                    .header(RESPONSE_USAGE_HEADER, "1"),
             )
             .await;
             self.check_cancelled()?;
@@ -226,11 +275,7 @@ impl Submission<'_> {
                 }
                 Err(error) if retryable_get(&error) => {
                     connected = false;
-                    if error
-                        .downcast_ref::<reqwest::Error>()
-                        .is_some_and(|e| e.status().is_none())
-                        && wait_if_offline(progress).await
-                    {
+                    if lookup_transport_failure(&error) && wait_if_offline(progress).await {
                         misses = 0;
                         continue;
                     }

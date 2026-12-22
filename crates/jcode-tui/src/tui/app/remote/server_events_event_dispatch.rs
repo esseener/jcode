@@ -76,6 +76,7 @@ pub(super) fn observe_turn_stream(
         // Legacy servers may start the next turn without TurnStarted or
         // KvCacheRequest. A reconnect to an open call is not a new request.
         if app.cost.remote_call.closed {
+            app.reset_streaming_tps();
             app.mark_stream_usage_call_boundary();
             remote.reset_call_output_tokens_seen();
         }
@@ -151,6 +152,7 @@ pub(in crate::tui::app) fn handle_server_event(
                 if previous != app.remote_turn_fence.active
                     && app.remote_turn_fence.active.is_some()
                 {
+                    app.reset_streaming_tps();
                     app.mark_stream_usage_call_boundary();
                     remote.reset_call_output_tokens_seen();
                 }
@@ -185,7 +187,7 @@ pub(in crate::tui::app) fn handle_server_event(
             }
             if !same_turn {
                 app.expire_local_resume_offer();
-                app.streaming.response_output.reset();
+                app.reset_streaming_tps();
                 app.mark_stream_usage_call_boundary();
                 remote.reset_call_output_tokens_seen();
                 app.serving_route = None;
@@ -232,7 +234,7 @@ pub(in crate::tui::app) fn handle_server_event(
             model,
             provider_name: Some(provider),
             error: None,
-            resolved_credential: Some(credential),
+            resolved_credential,
             provider_oauth_account_label,
             ..
         } = &event
@@ -240,10 +242,16 @@ pub(in crate::tui::app) fn handle_server_event(
         && app.is_serverless_session()
         && app.remote_provider_model.as_ref() == Some(model)
     {
-        return app.confirm_remote_serverless_account(
-            *credential,
-            provider_oauth_account_label.as_deref(),
-        );
+        return match resolved_credential {
+            Some(credential) => app.confirm_remote_serverless_account(
+                *credential,
+                provider_oauth_account_label.as_deref(),
+            ),
+            None => {
+                app.hosted_failover_source = None;
+                app.clear_hosted_account()
+            }
+        };
     }
     if identity.is_none()
         && app.remote_turn_fence.scoped()
@@ -297,8 +305,11 @@ pub(in crate::tui::app) fn handle_server_event(
                     return redraw;
                 }
                 if let ServerEvent::Error { message, .. } = &event {
-                    let recovered = recover_rejected_queued_continuation(app);
-                    if !recovered {
+                    if !hold_unknown_hosted_send(
+                        app,
+                        crate::network_retry::hosted_turn_stop(message),
+                    ) && !recover_rejected_queued_continuation(app)
+                    {
                         app.restore_failed_input_to_box();
                     }
                     app.clear_pending_remote_retry();
@@ -402,6 +413,17 @@ pub(super) fn should_defer_history_for_runtime_identity_with_allow(
         Some(false) => false,
         None => false,
     }
+}
+
+/// Only the gateway's outer execution status counts, never an HTTP code or
+/// quoted rejection inside another failure. Admission and 429s are separate.
+pub(super) fn hosted_request_rejection(message: &str) -> Option<&str> {
+    let message = message.trim();
+    let message = message.strip_prefix("Stream error: ").unwrap_or(message);
+    let (status, detail) = message
+        .strip_prefix("turn failed (")?
+        .split_once("): turn execution or persistence failed: ")?;
+    matches!(status, "400 Bad Request" | "409 Conflict").then_some(detail)
 }
 
 // These gateway rejections require a different route or a later attempt, not

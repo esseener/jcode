@@ -38,6 +38,7 @@ fn clipped_extraction_previews_are_not_replayed_as_user_commands() {
         .to_session(&json!({}), "test", &source.info(Some(&snap)))
         .unwrap();
     assert_eq!(file["replay_facts"]["background"], true);
+    assert!(file["replay_facts"].get("startup").is_none());
     assert_eq!(file["messages"], json!([]));
     assert_eq!(errors_in(&file).len(), 2);
     assert!(!file.to_string().contains("Session Context"));
@@ -540,7 +541,7 @@ fn ordinary_markdown_and_unverified_worker_lookalikes_are_not_split() {
         json!({"context":{"history":[quoted],"system":"Review this Markdown for errors."}});
     assert_eq!(
         history::for_replay(&ordinary, WORKER).messages,
-        [quoted.clone()]
+        std::slice::from_ref(&quoted)
     );
     let conversation = vec![user("start"), answer("ok"), quoted];
     let restored = history::for_replay(&json!({"context":{"history":conversation}}), WORKER);

@@ -25,6 +25,10 @@ fn token_usage_totals_counts_cache_reported_inputs_only_when_cache_fields_exist(
             cache_read_input_tokens: None,
             cache_creation_input_tokens: None,
             request_elapsed_ms: None,
+            partial: false,
+            response_only: false,
+            unpriced: false,
+            metered_cost_nanos: None,
         }),
     );
     session.add_message_ext(
@@ -41,6 +45,10 @@ fn token_usage_totals_counts_cache_reported_inputs_only_when_cache_fields_exist(
             cache_read_input_tokens: Some(150),
             cache_creation_input_tokens: Some(25),
             request_elapsed_ms: None,
+            partial: false,
+            response_only: false,
+            unpriced: false,
+            metered_cost_nanos: None,
         }),
     );
 
@@ -325,6 +333,61 @@ fn untouched_session_is_not_persisted_until_real_conversation_starts() -> Result
     );
     session.save()?;
     assert!(session_path(id)?.exists());
+    Ok(())
+}
+
+#[test]
+fn omitted_response_copy_preserves_only_surviving_gaps() -> Result<()> {
+    let _lock = lock_env();
+    let home = tempfile::tempdir()?;
+    let _home = EnvVarGuard::set("JCODE_HOME", home.path());
+    let mut parent = Session::create(None, None);
+    let prompt = parent.add_message(Role::User, Message::user("prompt").content);
+    parent.record_omitted_response()?;
+    let receipt = serde_json::from_value(serde_json::json!({
+        "input_tokens": 10, "output_tokens": 2, "metered_cost_nanos": 7
+    }))?;
+    parent.add_message_ext(
+        Role::Assistant,
+        Message::user("answer").content,
+        None,
+        Some(receipt),
+    );
+    let removed = parent.add_message(Role::User, Message::user("rewound").content);
+    parent.record_omitted_response()?;
+    parent.truncate_messages(2);
+
+    let mut fork = Session::create(Some(parent.id.clone()), None);
+    fork.inherit_history(&parent);
+    fork.save_fork(&parent.id, parent.display_name())?;
+    let fork = Session::load(&fork.id)?;
+    assert!(fork.has_omitted_response_after(&prompt));
+    assert!(!fork.has_omitted_response_after(&removed));
+
+    let mut recovered = Session::create(Some(parent.id.clone()), None);
+    for msg in parent.messages.iter().cloned() {
+        recovered.add_recovered_message(&parent, msg);
+    }
+    assert_ne!(recovered.messages[0].id, prompt);
+    assert!(!recovered.has_omitted_response_after(&prompt));
+    for copy in [&fork, &recovered] {
+        assert!(copy.has_omitted_response_after(&copy.messages[0].id));
+        assert!(!copy.has_omitted_response_since(2));
+        let totals = copy.token_usage_totals();
+        assert_eq!(totals.messages_with_token_usage, 1);
+        assert!(totals.partial);
+        assert_eq!(totals.complete_cost_nanos(), None);
+        assert!(
+            render_messages(copy)
+                .iter()
+                .any(|row| row.role == "assistant" && row.response_stats.is_none())
+        );
+    }
+
+    // A discarded recovery row must not shift its gap onto a retained one.
+    let mut filtered = Session::create(Some(parent.id.clone()), None);
+    filtered.add_recovered_message(&parent, parent.messages[1].clone());
+    assert_eq!(filtered.token_usage_totals().complete_cost_nanos(), Some(7));
     Ok(())
 }
 
@@ -2408,6 +2471,10 @@ fn cache_prompt_totals_preserve_mixed_provider_accounting_and_legacy_unknown() {
             cache_read_input_tokens: Some(6_000),
             cache_creation_input_tokens: Some(2_000),
             request_elapsed_ms: Some(1_234),
+            partial: false,
+            response_only: false,
+            unpriced: false,
+            metered_cost_nanos: None,
         },
         // Anthropic uncached input: read and write are disjoint.
         StoredTokenUsage {
@@ -2417,6 +2484,10 @@ fn cache_prompt_totals_preserve_mixed_provider_accounting_and_legacy_unknown() {
             cache_read_input_tokens: Some(7_000),
             cache_creation_input_tokens: Some(2_000),
             request_elapsed_ms: Some(1_234),
+            partial: false,
+            response_only: false,
+            unpriced: false,
+            metered_cost_nanos: None,
         },
     ] {
         let json = serde_json::to_string(&usage).unwrap();
@@ -2433,6 +2504,9 @@ fn cache_prompt_totals_preserve_mixed_provider_accounting_and_legacy_unknown() {
     let legacy: StoredTokenUsage = serde_json::from_str(r#"{"input_tokens":10000,"output_tokens":100,"cache_read_input_tokens":6000,"cache_creation_input_tokens":2000}"#).unwrap();
     assert_eq!(legacy.prompt_tokens, None);
     assert_eq!(legacy.request_elapsed_ms, None);
+    assert!(!legacy.partial);
+    assert!(!legacy.response_only);
+    assert_eq!(legacy.metered_cost_nanos, None);
     session.add_message_ext(Role::Assistant, vec![], None, Some(legacy));
     assert_eq!(session.token_usage_totals().cache_prompt_tokens, None);
     assert_eq!(session.token_usage_totals().cache_read_input_tokens, 19_000);

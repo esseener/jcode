@@ -3678,7 +3678,7 @@ impl App {
     /// discarded. Render-only resets intentionally preserve these counters,
     /// so full session clears must call this separately.
     pub(super) fn clear_live_usage_state(&mut self) {
-        self.cost = Default::default();
+        self.replace_usage_state(Default::default());
         self.streaming.response_output.reset();
         self.streaming.streaming_input_tokens = 0;
         self.streaming.streaming_output_tokens = 0;
@@ -3699,8 +3699,7 @@ impl App {
     /// replayed from the top, so everything from the aborted attempt must
     /// disappear or the replay would render duplicated output.
     pub(super) fn rollback_streaming_attempt(&mut self) {
-        self.streaming.response_output.reset();
-        self.mark_stream_usage_call_boundary();
+        self.rollback_usage_attempt();
         self.stream_buffer.clear();
         self.clear_streaming_render_state();
         self.streaming_tool_calls.clear();
@@ -3790,20 +3789,28 @@ impl App {
     ) {
         // A cumulative provider snapshot replaces the preview.
         self.streaming.response_output.unreported_bytes = 0;
-        let delta = if output_tokens >= *call_output_tokens_seen {
-            output_tokens - *call_output_tokens_seen
-        } else {
-            // Usage snapshots should be monotonic within one API call. If they are not,
-            // treat this as a reset and count the full value once.
-            output_tokens
-        };
-        if self.streaming.streaming_tps_collect_output {
-            self.streaming.streaming_total_output_tokens += delta;
-            if delta > 0 {
+        let previous = std::mem::replace(call_output_tokens_seen, output_tokens);
+        if self.streaming.streaming_tps_collect_output && !self.streaming.streaming_tps_incomplete {
+            let call = &mut self.cost.remote_call;
+            call.tps_timed = true;
+            let (prior, hidden) = *call.tps_base.get_or_insert((
+                self.streaming.streaming_total_output_tokens,
+                if previous <= output_tokens {
+                    previous
+                } else {
+                    0
+                },
+            ));
+            let Some(total) = prior.checked_add(output_tokens.saturating_sub(hidden)) else {
+                call.tps_overflow = true;
+                return;
+            };
+            call.tps_overflow = false;
+            if self.streaming.streaming_total_output_tokens != total {
+                self.streaming.streaming_total_output_tokens = total;
                 self.snapshot_streaming_tps();
             }
         }
-        *call_output_tokens_seen = output_tokens;
     }
 
     /// Submit input - just sets up message and flags, processing happens in next loop iteration
@@ -4077,19 +4084,7 @@ impl App {
         self.thinking_prefix_emitted = false;
         self.thinking_buffer.clear();
         self.streaming_tool_calls.clear();
-        self.streaming.streaming_input_tokens = 0;
-        self.streaming.streaming_output_tokens = 0;
-        self.streaming.streaming_cache_read_tokens = None;
-        self.streaming.streaming_cache_creation_tokens = None;
-        self.kv_cache.current_api_usage_recorded = false;
-        self.upstream_provider = None;
-        self.status_detail = None;
-        self.streaming.streaming_tps_start = None;
-        self.streaming.streaming_tps_elapsed = Duration::ZERO;
-        self.streaming.streaming_tps_collect_output = false;
-        self.streaming.streaming_total_output_tokens = 0;
-        self.streaming.streaming_tps_observed_output_tokens = 0;
-        self.streaming.streaming_tps_observed_elapsed = Duration::ZERO;
+        self.begin_inline_turn_usage();
         self.processing_started = Some(Instant::now());
         self.start_visible_turn();
         self.pending_turn = true;
@@ -4157,19 +4152,7 @@ impl App {
             self.thinking_prefix_emitted = false;
             self.thinking_buffer.clear();
             self.streaming_tool_calls.clear();
-            self.streaming.streaming_input_tokens = 0;
-            self.streaming.streaming_output_tokens = 0;
-            self.streaming.streaming_cache_read_tokens = None;
-            self.streaming.streaming_cache_creation_tokens = None;
-            self.kv_cache.current_api_usage_recorded = false;
-            self.upstream_provider = None;
-            self.status_detail = None;
-            self.streaming.streaming_tps_start = None;
-            self.streaming.streaming_tps_elapsed = Duration::ZERO;
-            self.streaming.streaming_tps_collect_output = false;
-            self.streaming.streaming_total_output_tokens = 0;
-            self.streaming.streaming_tps_observed_output_tokens = 0;
-            self.streaming.streaming_tps_observed_elapsed = Duration::ZERO;
+            self.begin_inline_turn_usage();
             self.processing_started = Some(Instant::now());
             self.start_queued_turn_timing(&messages);
             self.is_processing = true;

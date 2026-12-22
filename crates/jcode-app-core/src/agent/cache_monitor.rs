@@ -91,16 +91,10 @@ impl Agent {
     /// the request missed the KV cache.
     pub(super) fn finish_kv_cache_monitor_request(
         &mut self,
-        input: Option<u64>,
-        cache_read: Option<u64>,
-        cache_creation: Option<u64>,
+        usage: &super::messages::AttemptUsage,
     ) -> Option<ServerEvent> {
-        let reusable = crate::compaction::reusable_cache_tokens_from_usage(
-            self.provider.name(),
-            input.unwrap_or(0),
-            cache_read,
-            cache_creation,
-        );
+        let [input, _, cache_read, cache_creation] = usage.counters();
+        let reusable = usage.reusable_tokens();
         let miss = self.kv_cache_monitor.finish_request(reusable, cache_read);
         // Structured daemon-side usage record for every completed request
         // with reported usage, plus an explicit `usage_not_reported` record

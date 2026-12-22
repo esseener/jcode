@@ -199,6 +199,270 @@ fn isolated_gateway_test(name: &str) -> Result<bool> {
 }
 
 #[tokio::test]
+async fn byok_mobile_blank_chat_skips_an_unrenewable_login_only_with_pool_consent() -> Result<()> {
+    use jcode_serverless::{
+        auth_proxy::GRANT_HEADER,
+        gateway::{STREAM_TURN_HEADER, TURN_ID_HEADER},
+    };
+    use serde_json::{Value, json};
+
+    if !isolated_gateway_test(
+        "byok_mobile_blank_chat_skips_an_unrenewable_login_only_with_pool_consent",
+    )? {
+        return Ok(());
+    }
+    for enrolled in [false, true] {
+        let root = tempfile::tempdir()?;
+        let mut snapshot: Value = serde_json::from_str(&routing_response())?;
+        let alternate = &mut snapshot["routing"]["routes"][1];
+        alternate["account_key"] = "anthropic-api".into();
+        alternate["priority"] = 4.into();
+        alternate["auto_switch"] = enrolled.into();
+        let policy = ("get /v1/vault/routing ", 200, snapshot.to_string());
+        let mut steps = vec![
+            policy.clone(), // New chat, no model or environment selected.
+            policy.clone(), // The executor reads its own policy.
+            (
+                "x-jcode-provider: anthropic\r\n",
+                503,
+                "credential refresh unavailable".into(),
+            ),
+            policy.clone(), // The failed login still belongs to this revision.
+        ];
+        if enrolled {
+            steps.extend([
+                (
+                    "x-jcode-provider: anthropic#2\r\n",
+                    200,
+                    credential(ALTERNATE_SECRET),
+                ),
+                (
+                    ALTERNATE_SECRET,
+                    200,
+                    json!({"content":[{"type":"text", "text":"comfortable"}]}).to_string(),
+                ),
+            ]);
+        }
+        steps.push(policy); // Fence the sequence against an extra lookup or model request.
+        let (provider, server) = byok_mock(steps).await;
+        let signer = TenantGrantSigner::new(SecretString::new("mobile-pool-test"));
+        // Use the fixture's expected grant marker also on the gateway's discovery read.
+        let grant = signer.issue(&TenantId::remote(TEST_GRANT)?, "anthropic", 60);
+        let serving = provider.fork();
+        let gateway = start_gateway_with(
+            "127.0.0.1:0".parse()?,
+            root.path().into(),
+            provider.proxy_endpoint.clone(),
+            signer,
+            Arc::new(move |_, name| {
+                assert_eq!(name, "anthropic");
+                Ok(serving.fork())
+            }),
+            Arc::new(|_| Box::pin(async { TenantId::remote(TEST_GRANT) })),
+            Arc::new(sandbox::Pool::default()),
+        )
+        .await?;
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(std::time::Duration::from_secs(12))
+            .build()?;
+        let post = |path: &str| {
+            client
+                .post(format!("http://{}/v1/mobile/{path}", gateway.addr()))
+                .header(GRANT_HEADER, grant.expose())
+        };
+        let chat: Value = post("cloud")
+            .json(&json!({"req":"create_session"}))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        assert_eq!(chat["provider"], "anthropic");
+        let id = chat["event"]["session"]["session_id"].as_str().unwrap();
+        let stream = post("turn")
+            .bearer_auth("phone")
+            .header(TURN_ID_HEADER, uuid::Uuid::new_v4().to_string())
+            .header(STREAM_TURN_HEADER, "1")
+            .json(&json!({"req":"send_message", "session_id":id, "content":"Room temperature?"}))
+            .send()
+            .await?
+            .error_for_status()?
+            .text()
+            .await?;
+        let end: Value = serde_json::from_str(
+            stream
+                .lines()
+                .rev()
+                .find_map(|line| line.strip_prefix("data: "))
+                .unwrap(),
+        )?;
+        let body = end["body"].as_str().unwrap();
+        assert!(
+            !stream.contains(ALTERNATE_SECRET) && !stream.contains("vault_sync_requested\":true")
+        );
+        if enrolled {
+            assert_eq!(end["status"], "200 OK", "{body}");
+            let reply: Value = serde_json::from_str(body)?;
+            assert_eq!(reply["response"], "comfortable");
+            assert_eq!(reply["served_account"], "anthropic-api");
+            assert_eq!(reply["execution_environments"], json!([]));
+        } else {
+            assert_eq!(end["status"], "409 Conflict");
+            assert!(body.contains(&VaultRouteError::RenewalUnavailable.to_string()));
+        }
+        provider.fetch_routing().await?;
+        server.await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn byok_gateway_renews_claude_in_place_before_first_inference() -> Result<()> {
+    use jcode_serverless::{
+        auth_proxy::GRANT_HEADER,
+        gateway::{CAPABILITIES_HEADER, LiveVaultSync, STREAM_TURN_HEADER, TURN_ID_HEADER},
+    };
+    use serde_json::{Value, json};
+
+    if !isolated_gateway_test("byok_gateway_renews_claude_in_place_before_first_inference")? {
+        return Ok(());
+    }
+    for (repaired, rejected_before_upload) in [(true, false), (false, false), (false, true)] {
+        let storage = tempfile::tempdir()?;
+        let mut fresh: Value = serde_json::from_str(&routing_response())?;
+        fresh["routing_revision"] = 2.into();
+        // The old slot now belongs to another account. Even an automatic
+        // selection must resume the interrupted lookup by stable identity.
+        fresh["routing"]["routes"][0]["account_key"] = "claude:b".into();
+        fresh["routing"]["routes"][1]["account_key"] = "claude:a".into();
+        let mut steps = vec![("get /v1/vault/routing ", 200, routing_response())];
+        if rejected_before_upload {
+            // Another session reordered the vault during the first model call.
+            // A failed GET on the moved login must not ask for a new upload.
+            steps.extend([
+                ("get /v1/vault/credential |slot|anthropic", 200, credential(PRIMARY_SECRET)),
+                (PRIMARY_SECRET, 401, "token expired".into()),
+                (
+                    "post /v1/vault/credential/refresh |rejected|sk-primary-regression-secret|slot|anthropic",
+                    200,
+                    json!({"secret": ALTERNATE_SECRET, "routing_revision": 2}).to_string(),
+                ),
+            ]);
+        } else {
+            steps.extend([
+                (
+                    "x-jcode-provider: anthropic\r\n",
+                    503,
+                    "credential refresh unavailable".into(),
+                ),
+                // Confirm this slot still belongs to the requested login, then
+                // simulate one poll before the client's sync is visible.
+                ("get /v1/vault/routing ", 200, routing_response()),
+                ("get /v1/vault/routing ", 200, routing_response()),
+            ]);
+        }
+        steps.push(("get /v1/vault/routing ", 200, fresh.to_string()));
+        if repaired {
+            steps.extend([
+                (
+                    "x-jcode-provider: anthropic#2\r\n",
+                    200,
+                    json!({"secret": PRIMARY_SECRET, "routing_revision": 2}).to_string(),
+                ),
+                (
+                    "sk-primary-regression-secret|model|claude-opus-5-5",
+                    200,
+                    json!({"content":[{"type":"text","text":"continued"}]}).to_string(),
+                ),
+            ]);
+        } else {
+            steps.push((
+                "x-jcode-provider: anthropic#2\r\n",
+                503,
+                "credential refresh unavailable".into(),
+            ));
+            steps.push(("get /v1/vault/routing ", 200, fresh.to_string()));
+        }
+        let (provider, server) = byok_mock(steps).await;
+        let endpoint = provider.proxy_endpoint.clone();
+        let provider = std::sync::Mutex::new(Some(provider));
+        let signer = TenantGrantSigner::new(SecretString::new("renewal-test-key"));
+        let grant = signer.issue(&TenantId::remote("renewal-test")?, "anthropic", 60);
+        let gateway = start_agent_gateway(
+            "127.0.0.1:0".parse()?,
+            storage.path().to_owned(),
+            endpoint,
+            signer,
+            Arc::new(move |ctx, _| {
+                let mut provider = provider.lock().unwrap().take().expect("only one turn");
+                provider.vault_sync = LiveVaultSync::capture();
+                provider.vault_routes = ctx.vault_routes().clone();
+                Ok(Arc::new(provider))
+            }),
+        )
+        .await?;
+        let reply = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(std::time::Duration::from_secs(6))
+            .build()?
+            .post(format!(
+                "http://{}/v1/sessions/renewal/turn",
+                gateway.addr()
+            ))
+            .header(GRANT_HEADER, grant.expose())
+            .header(STREAM_TURN_HEADER, "1")
+            .header(TURN_ID_HEADER, uuid::Uuid::new_v4().to_string())
+            .header(CAPABILITIES_HEADER, "turns.v1,turns.recovery.v1")
+            .header("x-jcode-handoff", "v1")
+            .json(
+                &json!({"provider":"anthropic", "prompt":"continue", "context": {
+                    "route": {"model":"claude-opus-5-5", "api_method":"claude-oauth@a"},
+                    "allow_account_failover":repaired
+                }}),
+            )
+            .send()
+            .await?
+            .text()
+            .await?;
+        let events: Vec<Value> = reply
+            .lines()
+            .filter_map(|l| l.strip_prefix("data: "))
+            .map(serde_json::from_str)
+            .collect::<Result<_, _>>()?;
+        let syncs: Vec<_> = events
+            .iter()
+            .filter(|e| e["vault_sync_requested"] == true)
+            .collect();
+        if rejected_before_upload {
+            assert!(syncs.is_empty(), "{reply}");
+        } else {
+            assert_eq!(syncs.len(), 1, "{reply}");
+            assert_eq!(syncs[0]["committed"], true);
+        }
+        let end = events.last().unwrap();
+        let body = end["body"].as_str().unwrap();
+        if repaired {
+            assert_eq!(end["status"], "200 OK", "{reply}");
+            let result: Value = serde_json::from_str(body)?;
+            assert_eq!(result["served_account"], "claude:a");
+            assert_eq!(result["response"], "continued");
+        } else {
+            assert_eq!(end["status"], "409 Conflict", "{reply}");
+            assert!(body.contains("/login"), "{body}");
+            assert!(!body.contains(&VaultRouteError::Missing.to_string()));
+            if !rejected_before_upload {
+                assert!(body.contains("hosted turn not replayable"), "{body}");
+            }
+        }
+        assert!(!reply.contains(PRIMARY_SECRET));
+        assert!(!reply.contains(ALTERNATE_SECRET));
+        server.await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn byok_gateway_onboarding_model_intent() -> Result<()> {
     use jcode_serverless::auth_proxy::GRANT_HEADER;
     use serde_json::{Value, json};
@@ -377,6 +641,7 @@ async fn byok_gateway_exhausted_oauth_default_requires_pool_consent() -> Result<
                 assert_eq!(result["served_account"], "openai:b");
                 assert_eq!(result["served_model"], "gpt-6.3-astra");
                 assert_eq!(result["response"], "ok");
+                assert!(result.get("session_api_cost").is_none());
             }
             429 => assert!(
                 body.contains("selected serverless account has exhausted its usage quota"),
@@ -500,6 +765,155 @@ async fn byok_gateway_v1_10_implicit_sol_fallback() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn byok_gateway_retries_overload_after_clock_without_replaying_tool() -> Result<()> {
+    use jcode_serverless::{
+        auth_proxy::GRANT_HEADER,
+        gateway::{
+            CAPABILITIES_HEADER, LiveTurnEvent as E, LiveTurnProgress, SERVING_MODEL_HEADER,
+            STREAM_TURN_HEADER, TURN_ID_HEADER,
+        },
+    };
+    use serde_json::{Value, json};
+
+    if !isolated_gateway_test("byok_gateway_retries_overload_after_clock_without_replaying_tool")? {
+        return Ok(());
+    }
+    let storage = tempfile::tempdir()?;
+    let clock = format!(
+        "data: {}\n\ndata: {}\n\n",
+        json!({"type":"response.output_item.done", "item":{"type":"function_call",
+            "id":"fc_clock", "call_id":"call_clock", "name":"clock", "arguments":r#"{"action":"curr_time"}"#}}),
+        json!({"type":"response.completed", "response":{"id":"response-clock"}}),
+    );
+    let overloaded = native_retry::openai_overload_after([
+        json!({"type":"response.output_item.added", "item":{"type":"reasoning",
+            "id":"rs_rejected", "summary":[]}}),
+        json!({"type":"response.output_item.done", "item":{"type":"reasoning",
+            "id":"rs_rejected", "summary":[], "encrypted_content":"rejected-state"}}),
+    ]);
+    let routing = ("get /v1/vault/routing ", 200, openai_routing_response());
+    let login = (
+        "x-jcode-provider: openai\r\n",
+        200,
+        credential(PRIMARY_SECRET),
+    );
+    let request =
+        "authorization: bearer sk-primary-regression-secret|model|gpt-6.3-astra|effort|disabled";
+    let (provider, server) = openai_mock(vec![
+        routing.clone(),
+        login.clone(),
+        (request, 200, clock),
+        routing.clone(),
+        login,
+        (request, 200, overloaded),
+        // Only the second inference retries, without another vault lookup.
+        (request, 200, responses_sse("recovered")),
+        routing, // Post-turn probe catches any extra request.
+    ])
+    .await;
+    let signer = TenantGrantSigner::new(SecretString::new("overload-test-key"));
+    let grant = signer.issue(&TenantId::remote("overload-test")?, "openai", 60);
+    let serving = provider.fork();
+    let gateway = start_agent_gateway(
+        "127.0.0.1:0".parse()?,
+        storage.path().to_owned(),
+        provider.proxy_endpoint.clone(),
+        signer,
+        Arc::new(move |_, _| Ok(serving.fork())),
+    )
+    .await?;
+    let session = format!("http://{}/v1/sessions/overload", gateway.addr());
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(std::time::Duration::from_secs(12))
+        .build()?;
+    let stream = client
+        .post(format!("{session}/turn"))
+        .header(GRANT_HEADER, grant.expose())
+        .header(CAPABILITIES_HEADER, "turns.v1,turns.recovery.v1")
+        .header(TURN_ID_HEADER, "clock-turn")
+        .header(STREAM_TURN_HEADER, "1")
+        .header(SERVING_MODEL_HEADER, "1")
+        .json(
+            &json!({"provider":"openai", "prompt":"What time is it?", "context": {
+                "route":{"model":"gpt-6.3-astra", "api_method":"openai-oauth@a"},
+                "reasoning_effort":"persistent"
+            }}),
+        )
+        .send()
+        .await?
+        .error_for_status()?
+        .text()
+        .await?;
+    let mut frames: Vec<Value> = stream
+        .lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .map(serde_json::from_str)
+        .collect::<Result<_, _>>()?;
+    let end = frames.pop().expect("missing turn result");
+    assert_eq!(end["type"], "end");
+    assert_eq!(end["status"], "200 OK", "{stream}");
+    assert!(
+        !stream.contains("rs_rejected")
+            && !stream.contains("rejected-state")
+            && !stream.contains("overloaded"),
+        "{stream}"
+    );
+    let result: Value = serde_json::from_str(end["body"].as_str().unwrap())?;
+    assert_eq!(result["session_id"], "overload");
+    assert_eq!(result["served_account"], "openai:a");
+    assert_eq!(result["served_model"], "gpt-6.3-astra");
+    assert_eq!(result["response"], "recovered");
+
+    // Check the milestones, not frame boundaries or argument chunking.
+    let mut steps = Vec::new();
+    let mut answer = String::new();
+    for frame in frames {
+        assert_eq!(frame["type"], "progress");
+        let progress: LiveTurnProgress = serde_json::from_value(frame)?;
+        if let Some(account) = progress.served_account {
+            assert_eq!(account, "openai:a");
+        }
+        for event in progress.events {
+            match event {
+                E::ToolStart { id, name } if id == "call_clock" && name == "clock" => {
+                    steps.push("start")
+                }
+                E::ToolExec { id } if id == "call_clock" => steps.push("exec"),
+                E::ToolDone {
+                    id,
+                    output,
+                    is_error: false,
+                } if id == "call_clock" => {
+                    chrono::DateTime::parse_from_rfc3339(&output)?;
+                    steps.push("done");
+                }
+                E::Retrying { attempt: 2, .. } => steps.push("retry"),
+                E::Text { text } if steps.last() == Some(&"retry") => answer.push_str(&text),
+                E::ToolInput { .. } | E::Todos { .. } => {}
+                other => panic!("unexpected gateway event: {other:?}"),
+            }
+        }
+    }
+    assert_eq!(steps, ["start", "exec", "done", "retry"], "{stream}");
+    assert_eq!(answer, "recovered");
+    let saved: Value = client
+        .get(format!("{session}/turns/clock-turn/result"))
+        .header(GRANT_HEADER, grant.expose())
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    assert_eq!(saved["turn_id"], "clock-turn");
+    assert_eq!(saved["served_account"], result["served_account"]);
+    assert_eq!(saved["response"], result["response"]);
+    provider.fetch_routing().await?;
+    server.await?;
+    Ok(())
+}
+
 const PRIOR_CLOCK_ID: &str = "call_prior_clock";
 const PRIOR_CLOCK_TIME: &str = "2026-12-07T14:20:00+00:00";
 
@@ -593,6 +1007,12 @@ async fn byok_gateway_api_fallback_preserves_local_clock_history() -> Result<()>
     assert_eq!(result["served_account"], "openai-api");
     assert_eq!(result["served_model"], "gpt-6.3-astra");
     assert_eq!(result["response"], "ok");
+    // The selected OAuth route failed over to an API key. Only the new
+    // response (3 input, 2 output) is covered, not the submitted history.
+    assert_eq!(
+        result["session_api_cost"],
+        json!({"nanos":"104000", "partial":true})
+    );
     Ok(())
 }
 
@@ -601,7 +1021,9 @@ async fn byok_gateway_streams_api_fallback_before_turn_completion() -> Result<()
     use futures::{AsyncBufReadExt, TryStreamExt, io::BufReader};
     use jcode_serverless::{
         auth_proxy::GRANT_HEADER,
-        gateway::{SERVING_MODEL_HEADER, STREAM_TURN_HEADER, TURN_ID_HEADER},
+        gateway::{
+            RESPONSE_USAGE_HEADER, SERVING_MODEL_HEADER, STREAM_TURN_HEADER, TURN_ID_HEADER,
+        },
     };
     use serde_json::{Value, json};
 
@@ -632,7 +1054,7 @@ async fn byok_gateway_streams_api_fallback_before_turn_completion() -> Result<()
                     json!({"type":"response.output_text.delta", "delta":"API fallback reply"}),
                     json!({"type":"response.completed", "response":{
                         "id":"response-test", "model":"gpt-actual-2077",
-                        "usage":{"input_tokens":3, "output_tokens":2}
+                        "usage":{"input_tokens":3, "output_tokens":2, "input_tokens_details":{"cached_tokens":2,"cache_write_tokens":0}}
                     }}),
                 ),
             ),
@@ -655,23 +1077,30 @@ async fn byok_gateway_streams_api_fallback_before_turn_completion() -> Result<()
         .timeout(std::time::Duration::from_secs(10))
         .build()?;
     let session = format!("http://{}/v1/sessions/fallback", gateway.addr());
-    let lookup = async |path: &str, opt_in: Option<&str>, status: u16| -> Result<Value> {
-        let mut request = client
-            .get(format!("{session}/turns/reply/{path}"))
-            .header(GRANT_HEADER, grant.expose());
-        if let Some(value) = opt_in {
-            request = request.header(SERVING_MODEL_HEADER, value);
-        }
-        let response = request.send().await?;
-        assert_eq!(response.status().as_u16(), status);
-        let result: Value = response.json().await?;
-        assert_eq!(result["served_account"], "openai-api");
-        Ok(result)
-    };
+    let measured = json!({"input_tokens":3, "output_tokens":2, "cache_read_input_tokens":2,
+        "cache_creation_input_tokens":0, "input_includes_cache":true});
+    let lookup =
+        async |path: &str, opt_in: Option<&str>, counters: bool, status: u16| -> Result<Value> {
+            let mut request = client
+                .get(format!("{session}/turns/reply/{path}"))
+                .header(GRANT_HEADER, grant.expose());
+            if let Some(value) = opt_in {
+                request = request.header(SERVING_MODEL_HEADER, value);
+            }
+            if counters {
+                request = request.header(RESPONSE_USAGE_HEADER, "1");
+            }
+            let response = request.send().await?;
+            assert_eq!(response.status().as_u16(), status);
+            let result: Value = response.json().await?;
+            assert_eq!(result["served_account"], "openai-api");
+            Ok(result)
+        };
     let response = client
         .post(format!("{session}/turn"))
         .header(GRANT_HEADER, grant.expose())
         .header(TURN_ID_HEADER, "reply")
+        .header(RESPONSE_USAGE_HEADER, "1")
         .header(STREAM_TURN_HEADER, "1")
         .json(&json!({
             "prompt": "reply", "provider": "openai",
@@ -715,6 +1144,10 @@ async fn byok_gateway_streams_api_fallback_before_turn_completion() -> Result<()
             assert_eq!(receipt["response"], "API fallback reply");
             assert_eq!(receipt["served_account"], "openai-api");
             assert_eq!(receipt["served_model"], "gpt-actual-2077");
+            assert!(receipt.get("session_api_cost").is_none(), "unknown model");
+            assert_eq!(receipt["response_usage"], measured);
+            assert!(receipt.get("usage").is_none());
+            assert!(receipt.get("api_cost_usd").is_none());
             ended = true;
         } else if let Some(account) = frame.get("served_account") {
             assert_eq!(frame["type"], "progress");
@@ -724,11 +1157,14 @@ async fn byok_gateway_streams_api_fallback_before_turn_completion() -> Result<()
             last_seq = seq;
             models.push(frame["served_model"].as_str().unwrap().to_owned());
             if let Some(release) = release.take() {
-                let poll = lookup("progress", None, 200).await?;
+                assert!(frame.get("response_usage").is_none());
+                let poll = lookup("progress", None, true, 200).await?;
+                assert!(poll.get("response_usage").is_none());
                 assert_eq!(poll["served_model"], "gpt-future-native-2077");
-                let old = lookup("result", None, 202).await?;
+                let old = lookup("result", None, false, 202).await?;
                 assert!(old.get("served_model").is_none());
-                let new = lookup("result", Some("1"), 202).await?;
+                let new = lookup("result", Some("1"), true, 202).await?;
+                assert!(new.get("response_usage").is_none());
                 assert_eq!(new["served_model"], poll["served_model"]);
                 release.send(()).unwrap();
             }
@@ -736,14 +1172,22 @@ async fn byok_gateway_streams_api_fallback_before_turn_completion() -> Result<()
     }
     assert!(ended, "missing terminal response");
     assert_eq!(models, ["gpt-future-native-2077", "gpt-actual-2077"]);
-    for opt_in in [None, Some("0"), Some("1")] {
-        let result = lookup("result", opt_in, 200).await?;
+    for (opt_in, counters) in [
+        (None, false),
+        (Some("0"), false),
+        (Some("1"), false),
+        (Some("1"), true),
+    ] {
+        let result = lookup("result", opt_in, counters, 200).await?;
         let mut expected = json!({
             "session_id":"fallback", "turn_id":"reply", "response":"API fallback reply",
             "served_account":"openai-api"
         });
         if opt_in == Some("1") {
             expected["served_model"] = "gpt-actual-2077".into();
+        }
+        if counters {
+            expected["response_usage"] = measured.clone();
         }
         assert_eq!(result, expected);
     }

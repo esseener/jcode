@@ -13,6 +13,7 @@ mod attempts;
 mod display;
 mod follow;
 mod history;
+mod startup;
 pub(crate) use history::{background_sessions, is_auxiliary_preview};
 
 /// Only the selected session needs a ledger. Refresh it when a live checkpoint
@@ -20,6 +21,7 @@ pub(crate) use history::{background_sessions, is_auxiliary_preview};
 pub(super) struct ReplaySource {
     tenant: String,
     session: String,
+    host: Option<String>,
     opened_at: DateTime<Utc>,
     ledger: Option<(follow::LedgerMark, Instant)>,
     turns: Vec<TurnLogEntry>,
@@ -28,6 +30,7 @@ pub(super) struct ReplaySource {
 #[derive(Default)]
 pub(super) struct SessionInfo {
     usage: Option<SessionUsageSnapshot>,
+    tenant: startup::TenantFacts,
     onboarding: Vec<OnboardingEvent>,
     workdir: Option<String>,
     attached: bool,
@@ -39,19 +42,21 @@ impl ReplaySource {
         Self {
             tenant,
             session,
+            host: None,
             opened_at: Utc::now(),
             ledger: None,
             turns: vec![],
         }
     }
 
-    /// Keep only this row's facts while the polling lock is held.
+    /// Keep only the selected row’s facts while preparing the replay.
     pub(super) fn info(&self, snap: Option<&GatewayStatusSnapshot>) -> SessionInfo {
         let Some(snap) = snap else {
             return SessionInfo::default();
         };
         let selected = |t: &str, s: &str| t == self.tenant && s == self.session;
         SessionInfo {
+            tenant: startup::TenantFacts::new(snap, &self.tenant),
             usage: snap
                 .session_usage
                 .iter()
@@ -70,8 +75,7 @@ impl ReplaySource {
                 .iter()
                 .find(|w| selected(&w.tenant_id, &w.session_id))
                 .and_then(|w| w.workdir.clone()),
-            attached: super::live_sessions(snap)
-                .contains(&(self.tenant.as_str(), self.session.as_str())),
+            attached: super::live_session_keys(snap).any(|(t, s)| selected(t, s)),
             working: snap
                 .working_sessions
                 .iter()
@@ -96,17 +100,10 @@ impl ReplaySource {
             Ok(body) => serde_json::from_slice(&body).context("parse transcript")?,
             // A failed first turn can have diagnostics but no saved messages.
             // Never treat an authorization or transport failure as a missing file.
-            Err(e)
-                if matches!(
-                    e.to_string().trim(),
-                    "no saved transcript"
-                        | "gateway returned HTTP/1.1 404 Not Found no saved transcript"
-                ) =>
-            {
-                json!({})
-            }
+            Err(e) if e.is::<super::admin::MissingTranscript>() => json!({}),
             Err(e) => return Err(e.context("fetch transcript")),
         };
+        self.host = startup::gateway_host(gateway_url).map(str::to_owned);
         let mark = follow::LedgerMark::new(&saved, info);
         if mark.needs_refresh(self.ledger.as_ref()) {
             // Older gateways don't have /turns. Their status and onboarding
@@ -161,6 +158,8 @@ impl ReplaySource {
         if background {
             // A sidecar's own stream is not a reply in the recovered chat.
             out["replay_facts"]["live_progress"] = Value::Null;
+        } else {
+            self.apply_startup(&mut out, saved, info);
         }
         let live = out["replay_facts"]["live_progress"].is_object();
         let mut events = attempts::merge(

@@ -1,3 +1,4 @@
+use super::messages::AttemptUsage;
 use super::response_recovery::MalformedToolCallInfo;
 use super::*;
 
@@ -19,6 +20,27 @@ mod stream_request_preparation;
 pub(super) use turn_network_recovery_mpsc::NetworkRecoveryAction;
 #[path = "turn_network_recovery_mpsc.rs"]
 mod turn_network_recovery_mpsc;
+
+impl AttemptUsage {
+    fn live_event(
+        &self,
+        budget: usize,
+        cache_write_ttls: Option<jcode_message_types::CacheWriteTtls>,
+    ) -> ServerEvent {
+        let [input, output, cache_read_input, cache_creation_input] = self.counters();
+        ServerEvent::TokenUsage {
+            input: input.unwrap_or(0),
+            output: output.unwrap_or(0),
+            response_only: self.mirror,
+            prompt_tokens: self.prompt_tokens,
+            cache_read_input,
+            cache_creation_input,
+            cache_write_ttls,
+            effective_budget: Some(budget),
+            pricing: self.pricing(),
+        }
+    }
+}
 
 impl Agent {
     #[cfg(test)]
@@ -249,17 +271,23 @@ impl Agent {
             // waiting for the provider stream.
             drop(cache_signature_messages);
             drop(ephemeral_signature_messages);
+            let mut usage = AttemptUsage::for_agent(self);
             let mut keepalive = stream_keepalive_ticker();
+            let hosted = crate::serverless_client::continuity::Tracking::new(
+                &self.session,
+                provider.name(),
+                lease.hosted.as_ref(),
+            )?;
             let mut stream = {
                 provider.set_session_id(&self.session.id);
                 provider.set_soft_interrupt_queue(self.soft_interrupt_queue());
-                let mut complete_future = std::pin::pin!(provider.complete_split(
+                let mut complete_future = std::pin::pin!(hosted.bind(provider.complete_split(
                     send_messages,
                     &tools,
                     &split_prompt.static_part,
                     &split_prompt.dynamic_part,
                     resume_session_id.as_deref(),
-                ));
+                )));
                 loop {
                     tokio::select! {
                         _ = keepalive.tick() => {
@@ -373,10 +401,8 @@ impl Agent {
             let mut current_tool: Option<String> = None;
             let mut streaming_tools: HashMap<String, (ToolCall, String)> = HashMap::new();
             let mut generated_image_contexts: Vec<Vec<ContentBlock>> = Vec::new();
-            let mut usage_input: Option<u64> = None;
-            let mut usage_output: Option<u64> = None;
-            let mut usage_cache_read: Option<u64> = None;
-            let mut usage_cache_creation: Option<u64> = None;
+            let mut last_published_usage = None;
+            let mut cache_write_ttls = None;
             let mut usage_recorder = StreamUsageRecorder::new(&self.session.id);
             let mut serving_auth = None;
             let mut saw_message_end = false;
@@ -503,6 +529,7 @@ impl Agent {
                     &mut text_content,
                     &mut tool_calls,
                     &mut sdk_tool_results,
+                    Some(&event_tx),
                 ) {
                     Ok(event) => event,
                     Err(e) if self.provider.owns_agent_loop() => {
@@ -679,73 +706,52 @@ impl Agent {
                                 duration_secs: None,
                             });
                         }
-                        // Render as a regular tool row: start, input, exec, done.
-                        use jcode_message_types::provider_native::ProviderNativeToolEvent;
-                        let already_open =
-                            jcode_message_types::provider_native::provider_native_display(
-                                &provider, &item,
-                            )
-                            .is_some_and(|display| provider_native_tracker.is_started(&display.id));
-                        match provider_native_tracker.observe(&provider, &item) {
-                            Some(ProviderNativeToolEvent::Started { id, name, input }) => {
+                        use jcode_message_types::provider_native::{
+                            PROVIDER_NATIVE_OPENAI, provider_native_display,
+                        };
+                        if let Some(display) = provider_native_display(&provider, &item) {
+                            let already_open = provider_native_tracker.is_started(&display.id);
+                            let display = provider_native_tracker.track_display(display);
+                            if !already_open {
                                 let _ = event_tx.send(ServerEvent::ToolStart {
-                                    id: id.clone(),
-                                    name: name.clone(),
+                                    id: display.id.clone(),
+                                    name: display.name.clone(),
                                 });
-                                let _ = event_tx.send(ServerEvent::ToolInput {
-                                    id: Some(id.clone()),
-                                    delta: input.to_string(),
-                                });
-                                let _ = event_tx.send(ServerEvent::ToolExec { id, name });
+                                tool_id_to_name.insert(display.id.clone(), display.name.clone());
                             }
-                            Some(ProviderNativeToolEvent::Completed {
-                                id,
-                                name,
-                                input,
-                                output,
-                                is_error,
-                            }) => {
-                                if already_open
-                                    && provider == jcode_message_types::provider_native::PROVIDER_NATIVE_OPENAI
+                            // ToolInput is append-only and ToolExec closes the argument
+                            // stream. OpenAI's added snapshot is a timing signal, not
+                            // the authoritative input. Anthropic sends input at start.
+                            let input_ready = if provider == PROVIDER_NATIVE_OPENAI {
+                                display.output.is_some()
+                            } else {
+                                !already_open
+                            };
+                            if input_ready {
+                                if let Some(input) = display.input
+                                    && !input.is_null()
+                                    && !input.as_object().is_some_and(|o| o.is_empty())
                                 {
-                                    // OpenAI only supplies action/query metadata in
-                                    // the final snapshot, after execution started.
                                     let _ = event_tx.send(ServerEvent::ToolInput {
-                                        id: Some(id.clone()),
+                                        id: Some(display.id.clone()),
                                         delta: input.to_string(),
                                     });
                                 }
-                                if !already_open {
-                                    // Result without a start (e.g. OpenAI items
-                                    // arrive whole): open the row first.
-                                    let _ = event_tx.send(ServerEvent::ToolStart {
-                                        id: id.clone(),
-                                        name: name.clone(),
-                                    });
-                                    let _ = event_tx.send(ServerEvent::ToolInput {
-                                        id: Some(id.clone()),
-                                        delta: input.to_string(),
-                                    });
-                                    let _ = event_tx.send(ServerEvent::ToolExec {
-                                        id: id.clone(),
-                                        name: name.clone(),
-                                    });
-                                }
-                                let _ = event_tx.send(ServerEvent::ToolDone {
-                                    id,
-                                    name,
-                                    output,
-                                    error: is_error.then(|| "Provider tool error".to_string()),
+                                let _ = event_tx.send(ServerEvent::ToolExec {
+                                    id: display.id.clone(),
+                                    name: display.name.clone(),
                                 });
                             }
-                            None => {}
-                        }
-                        if let Some(display) =
-                            jcode_message_types::provider_native::provider_native_display(
-                                &provider, &item,
-                            )
-                        {
-                            tool_id_to_name.insert(display.id, display.name);
+                            if let Some(output) = display.output {
+                                let _ = event_tx.send(ServerEvent::ToolDone {
+                                    id: display.id,
+                                    name: display.name,
+                                    output,
+                                    error: display
+                                        .is_error
+                                        .then(|| "Provider tool error".to_string()),
+                                });
+                            }
                         }
                         provider_native_items.push(text_content.len(), provider, item);
                     }
@@ -894,6 +900,7 @@ impl Agent {
                             &mut text_content,
                             &mut tool_calls,
                             &mut sdk_tool_results,
+                            Some(&event_tx),
                         )?;
                     }
                     StreamEvent::GeneratedImage {
@@ -939,54 +946,39 @@ impl Agent {
                             });
                         }
                     }
+                    StreamEvent::CacheWriteTtls(ttls) => cache_write_ttls = Some(ttls),
+                    StreamEvent::InputIncludesCache(inclusive) => usage.observe_layout(inclusive),
+                    StreamEvent::MeteredCost(nanos) => usage.observe_cost(nanos),
                     StreamEvent::TokenUsage {
                         input_tokens,
                         output_tokens,
                         cache_read_input_tokens,
                         cache_creation_input_tokens,
                     } => {
-                        if let Some(input) = input_tokens {
-                            usage_input = Some(input);
-                        }
-                        if let Some(output) = output_tokens {
-                            usage_output = Some(output);
-                        }
-                        if let Some(cr) = cache_read_input_tokens {
-                            usage_cache_read =
-                                Some(usage_cache_read.map_or(cr, |prev| prev.max(cr)));
-                        }
-                        if let Some(cw) = cache_creation_input_tokens {
-                            usage_cache_creation =
-                                Some(usage_cache_creation.map_or(cw, |prev| prev.max(cw)));
-                        }
+                        let accepted = usage.observe(
+                            &mut usage_recorder,
+                            input_tokens,
+                            output_tokens,
+                            cache_read_input_tokens,
+                            cache_creation_input_tokens,
+                        );
                         // Don't hold output updates until the provider reports
                         // its prompt. Use the same wire zero as the final flush,
                         // never a previous request's context or session totals.
-                        if let Some(output) = usage_output {
-                            let _ = event_tx.send(ServerEvent::TokenUsage {
-                                input: usage_input.unwrap_or(0),
-                                output,
-                                cache_read_input: usage_cache_read,
-                                cache_creation_input: usage_cache_creation,
-                                effective_budget: Some(self.effective_context_budget().await),
-                            });
-                        }
-                        usage_recorder.observe(
-                            provider.name(),
-                            &provider.model(),
-                            [
-                                usage_input,
-                                usage_output,
-                                usage_cache_read,
-                                usage_cache_creation,
-                            ],
-                        );
-                        if let Some(input) = usage_input {
-                            self.update_compaction_usage_from_stream(
-                                input,
-                                usage_cache_read,
-                                usage_cache_creation,
-                            );
+                        if accepted && usage.has_output() {
+                            // A model-only terminal can invalidate a progress or
+                            // prior-turn account. Do not lag the usage snapshot.
+                            if usage.mirror {
+                                let identity = serving_identity();
+                                if identity != reported_identity {
+                                    reported_identity = identity;
+                                    publish_identity(provider.model(), reported_identity.clone());
+                                }
+                            }
+                            let budget = self.effective_context_budget().await;
+                            last_published_usage =
+                                Some((usage.pricing(), budget, cache_write_ttls));
+                            let _ = event_tx.send(usage.live_event(budget, cache_write_ttls));
                         }
                     }
                     StreamEvent::CacheObservation(observation) => {
@@ -1002,9 +994,14 @@ impl Agent {
                         content,
                         display_role,
                         client_ids,
+                        local_attachments,
                     } => {
-                        let event =
-                            self.record_relayed_soft_interrupt(content, display_role, client_ids);
+                        let event = self.record_relayed_soft_interrupt(
+                            content,
+                            display_role,
+                            client_ids,
+                            local_attachments.0,
+                        );
                         let _ = event_tx.send(event);
                     }
                     StreamEvent::ConnectionPhase { phase } => {
@@ -1046,6 +1043,7 @@ impl Agent {
                         if let StreamEvent::ServingRoute { auth_method, .. } = event {
                             serving_auth = Some(auth_method);
                         }
+                        usage.observe_mobile_model(model, serving_auth);
                         // Only a provider's response model can refine usage.
                         // The accepted request is for display, never a pin.
                         if let Some(model) = jcode_provider_core::display_response_model(model) {
@@ -1064,12 +1062,11 @@ impl Agent {
                     StreamEvent::RetryRollback { attempt, max } => {
                         serving_auth = None;
                         // Preserve reported usage from the failed attempt, but
-                        // never let its model or counters bleed into the retry.
+                        // never let its model, counters or cost bleed into the retry.
                         usage_recorder.finish();
-                        usage_input = None;
-                        usage_output = None;
-                        usage_cache_read = None;
-                        usage_cache_creation = None;
+                        usage.rollback();
+                        last_published_usage = None;
+                        cache_write_ttls = None;
                         // A transient transport fault hit mid-stream after partial
                         // output was already emitted; the provider is replaying the
                         // request from the top. Discard everything accumulated for
@@ -1258,7 +1255,12 @@ impl Agent {
                 );
                 continue 'turn_loop;
             }
-            self.checkpoint_receipts(&mut text_content, &mut tool_calls, &mut sdk_tool_results)?;
+            self.checkpoint_receipts(
+                &mut text_content,
+                &mut tool_calls,
+                &mut sdk_tool_results,
+                Some(&event_tx),
+            )?;
             if self.is_graceful_shutdown() {
                 break 'turn_loop;
             }
@@ -1274,19 +1276,8 @@ impl Agent {
             context_limit_retries = 0;
             network_recovery.record_success();
 
-            let api_elapsed = api_start.elapsed();
-            logging::info(&format!(
-                "API call complete in {:.2}s (input={} output={} cache_read={} cache_write={})",
-                api_elapsed.as_secs_f64(),
-                usage_input.unwrap_or(0),
-                usage_output.unwrap_or(0),
-                usage_cache_read.unwrap_or(0),
-                usage_cache_creation.unwrap_or(0),
-            ));
-            log_agent_provider_stream_lifecycle(
-                logging::LogLevel::Info,
+            let api_elapsed = usage.log_complete(
                 self,
-                "stream_complete",
                 api_start,
                 vec![
                     ("mode", "mpsc".to_string()),
@@ -1295,90 +1286,33 @@ impl Agent {
                         "stop_reason",
                         stop_reason.clone().unwrap_or_else(|| "none".to_string()),
                     ),
-                    ("input_tokens", usage_input.unwrap_or(0).to_string()),
-                    ("output_tokens", usage_output.unwrap_or(0).to_string()),
-                    ("cache_read", usage_cache_read.unwrap_or(0).to_string()),
-                    ("cache_write", usage_cache_creation.unwrap_or(0).to_string()),
                 ],
             );
 
-            if usage_input.is_some()
-                || usage_output.is_some()
-                || usage_cache_read.is_some()
-                || usage_cache_creation.is_some()
-            {
-                crate::telemetry::record_token_usage(
-                    usage_input.unwrap_or(0),
-                    usage_output.unwrap_or(0),
-                    usage_cache_read,
-                    usage_cache_creation,
-                );
-
-                let input = usage_input.unwrap_or(0);
-                let output = usage_output.unwrap_or(0);
-                let total = self
-                    .effective_context_tokens_from_usage(
-                        input,
-                        usage_cache_read,
-                        usage_cache_creation,
-                    )
-                    .saturating_add(output);
-                crate::session_metrics::record_token_usage(&self.session.id, total, output);
-                if usage_input.is_some() {
-                    crate::session_telemetry::save_context(
-                        &self.session,
-                        total.saturating_sub(output),
-                        Some(self.effective_context_budget().await),
-                        self.provider.name(),
-                        self.provider.active_resolved_credential(),
-                        self.provider.serving_oauth_account_label(),
-                    );
+            // Even a silent accepted response supersedes the previous request.
+            // Numeric placeholders are tagged Partial, never a free receipt.
+            let final_usage = match last_published_usage {
+                Some((pricing, budget, ttls)) => (pricing != usage.pricing()
+                    || ttls != cache_write_ttls)
+                    .then(|| usage.live_event(budget, cache_write_ttls)),
+                None => {
+                    Some(usage.live_event(self.effective_context_budget().await, cache_write_ttls))
                 }
+            };
+            if let Some(event) = final_usage {
+                let _ = event_tx.send(event);
             }
-
-            let has_reported_usage = usage_input.is_some()
-                || usage_output.is_some()
-                || usage_cache_read.is_some()
-                || usage_cache_creation.is_some();
-            // All snapshots with output were already published live.
-            if has_reported_usage && usage_output.is_none() {
-                let _ = event_tx.send(ServerEvent::TokenUsage {
-                    input: usage_input.unwrap_or(0),
-                    output: 0,
-                    cache_read_input: usage_cache_read,
-                    cache_creation_input: usage_cache_creation,
-                    effective_budget: Some(self.effective_context_budget().await),
-                });
-            }
-            // Native compaction is applied and announced below, after
-            // usage. Attribute this response's cache refresh now using
-            // evidence from the completed stream, not the later event or
-            // a heuristic based on a smaller prompt. RetryRollback clears
-            // this item, so discarded attempts cannot explain a real miss.
+            self.record_attempt_metrics(&usage).await;
+            // Attribute a refresh to this stream's native compaction before
+            // applying it below. Even a silent completion retires the prefix.
             if openai_native_compaction.is_some() {
                 self.kv_cache_monitor.note_provider_compaction();
             }
-            // Always finish the monitor for a completed stream, even when
-            // the provider reported no usage counters at all (native ACP):
-            // this consumes the pending request and leaves a
-            // `usage_not_reported` daemon record instead of silently
-            // carrying stale pending state into the next API call. A
-            // missing cache_read still never classifies as a miss.
-            if let Some(miss) = self.finish_kv_cache_monitor_request(
-                usage_input,
-                usage_cache_read,
-                usage_cache_creation,
-            ) {
+            if let Some(miss) = self.finish_kv_cache_monitor_request(&usage) {
                 let _ = event_tx.send(miss);
             }
 
-            // Store usage for debug queries
-            self.last_usage = TokenUsage {
-                input_tokens: usage_input.unwrap_or(0),
-                output_tokens: usage_output.unwrap_or(0),
-                cache_read_input_tokens: usage_cache_read,
-                cache_creation_input_tokens: usage_cache_creation,
-            };
+            self.last_usage = usage.snapshot();
 
             // Detect a transparent mid-request model switch (e.g. Anthropic's
             // retired `claude-fable-5` falling back to `claude-opus-4-8`). The
@@ -1431,29 +1365,22 @@ impl Agent {
                 content_blocks.push(tc.to_tool_use_block());
             }
 
+            let hosted_reply = hosted.reply_id(&self.session)?;
             let assistant_message_id = if !content_blocks.is_empty() {
                 crate::telemetry::record_assistant_response();
-                let token_usage = Some(crate::session::StoredTokenUsage {
-                    prompt_tokens: Some(self.effective_context_tokens_from_usage(
-                        self.last_usage.input_tokens,
-                        self.last_usage.cache_read_input_tokens,
-                        self.last_usage.cache_creation_input_tokens,
-                    )),
-                    input_tokens: self.last_usage.input_tokens,
-                    output_tokens: self.last_usage.output_tokens,
-                    cache_read_input_tokens: self.last_usage.cache_read_input_tokens,
-                    cache_creation_input_tokens: self.last_usage.cache_creation_input_tokens,
-                    request_elapsed_ms: Some(api_elapsed.as_millis() as u64),
-                });
+                let token_usage = self.stored_token_usage(&usage, api_elapsed);
                 let message_id =
                     self.add_message_ext(Role::Assistant, content_blocks, None, token_usage);
+                let message_id = hosted.bind_reply(&mut self.session, message_id, hosted_reply);
                 self.push_embedding_snapshot_if_semantic(&text_content);
                 self.session.save()?;
                 self.record_model_turn_usage(&usage_turn_id);
                 Some(message_id)
             } else {
+                self.session.record_omitted_response()?;
                 None
             };
+            hosted.delivered(&self.session);
 
             if let Some((encrypted_content, compacted_count, native_pre_tokens, native_trigger)) =
                 openai_native_compaction.take()
@@ -2035,6 +1962,7 @@ pub fn take_relayed_round(
     text: &mut String,
     tool_calls: &mut Vec<ToolCall>,
     results: &mut std::collections::HashMap<String, (String, bool)>,
+    mut attach: impl FnMut(&ToolCall, &mut crate::tool::ToolOutput),
 ) -> Option<(Vec<ContentBlock>, Vec<ContentBlock>)> {
     if results.is_empty() || !tool_calls.iter().any(|tc| results.contains_key(&tc.id)) {
         return None;
@@ -2055,11 +1983,18 @@ pub fn take_relayed_round(
     for tc in &done {
         assistant.push(tc.to_tool_use_block());
         let (content, is_error) = results.remove(&tc.id).unwrap_or_default();
-        user.push(ContentBlock::ToolResult {
-            tool_use_id: tc.id.clone(),
-            content: cap_sdk_tool_content_for_history(&tc.name, content),
-            is_error: is_error.then_some(true),
-        });
+        let content = cap_sdk_tool_content_for_history(&tc.name, content);
+        if is_error {
+            user.push(ContentBlock::ToolResult {
+                tool_use_id: tc.id.clone(),
+                content,
+                is_error: Some(true),
+            });
+        } else {
+            let mut output = crate::tool::ToolOutput::new(content);
+            attach(tc, &mut output);
+            user.extend(tool_output_to_content_blocks(tc.id.clone(), output));
+        }
     }
     Some((assistant, user))
 }

@@ -21,19 +21,35 @@ mod admin_session;
 mod cancellation;
 mod client_identity;
 pub mod client_view;
+mod continuity;
 mod disk;
+mod environments;
+pub use environments::{EnvironmentActivity, ExecutionTarget, ExecutionWork};
 pub mod handoff;
 mod hardware;
 pub use hardware::TenantHardwareSnapshot;
 mod idle;
 mod inventory;
 mod metrics;
+mod mobile;
+mod mobile_device;
+mod mobile_http;
+pub use mobile_device::{
+    MOBILE_DEVICE_PATH, MOBILE_DEVICE_PROTOCOL, MOBILE_SHARE_HEADER, MobileDevice,
+    MobileDeviceHandler, valid_device_name, valid_mobile_id,
+};
+pub use mobile_http::MobileWorkspace;
 mod onboarding;
 pub mod oplog;
 pub use onboarding::{
     ExperienceFeedback, OnboardingEvent, TenantOnboardingSnapshot, submit_feedback,
 };
+mod response_usage;
 mod serving;
+mod session_cost;
+pub use response_usage::{RESPONSE_USAGE_HEADER, ResponseUsage, SESSION_API_COST_HEADER};
+pub use session_cost::live_api_cost_reporter;
+mod session_file;
 pub mod session_index;
 mod session_usage;
 pub use serving::{live_serving_reporter, report_live_served_account, valid_served_model};
@@ -105,6 +121,7 @@ fn admin_transcript_view(
         None => serde_json::json!({ "turns": [] }),
     };
     if let Some(obj) = saved.as_object_mut() {
+        session_file::remove_receipts(obj);
         // A user-supplied session file cannot stand in for a client report.
         obj.remove("client_view");
         if let Some(view) = &view {
@@ -194,16 +211,17 @@ pub const SERVING_MODEL_HEADER: &str = "x-jcode-serving-model";
 
 mod capabilities;
 pub use capabilities::{
-    CAP_ACCOUNT_ROUTING_V1, CAP_EXACT_ROUTE_V1, CAP_EXEC_WORKER_V1, CAP_IDLE_CLOSE_V1,
-    CAP_JARVIS_V1, CAP_LIVE_OAUTH_V1, CAP_LIVE_VAULT_ROUTES_V1, CAP_OUTPUT_CHUNK_V1,
-    CAP_PROBE_ENV_V1, CAP_RUN_HOOK_V1, CAP_TURN_CANCEL_V1, CAP_TURN_CONTEXT_V1,
+    CAP_ACCOUNT_ROUTING_V1, CAP_ENV_SANDBOX_V1, CAP_EXACT_ROUTE_V1, CAP_EXEC_WORKER_V1,
+    CAP_IDLE_CLOSE_V1, CAP_JARVIS_V1, CAP_LIVE_OAUTH_V1, CAP_LIVE_VAULT_ROUTES_V1,
+    CAP_MOBILE_CLOUD_V1, CAP_MOBILE_DEVICE_V1, CAP_NATIVE_CONTINUITY_V1, CAP_OUTPUT_CHUNK_V1,
+    CAP_PROBE_ENV_V1, CAP_RUN_HOOK_V1, CAP_TOOL_SCOPE_V1, CAP_TURN_CANCEL_V1, CAP_TURN_CONTEXT_V1,
     CAP_TURN_CONTROLS_V1, CAP_TURN_PROGRESS_V1, CAP_TURN_RECOVERY_V1, CAP_TURN_STREAM_V1,
     CAP_TURNS_V1, CAP_VIDEO_INPUT_V1, CAP_WORKER_CALLBACKS_V1, CAP_WORKER_INFERENCE_V1,
     HOSTED_NO_REPLAY, SERVER_SUPPORTED_CAPABILITIES, check_capabilities,
 };
 
 mod turn_types;
-pub use turn_types::{JarvisMode, TurnContext, TurnRequest, TurnResult, TurnRoute};
+pub use turn_types::{JarvisMode, ToolScope, TurnContext, TurnRequest, TurnResult, TurnRoute};
 
 /// Acquire executor resources after session admission but before charging usage.
 /// The returned guard stays alive until execution completes or is cancelled.
@@ -226,6 +244,8 @@ pub type TurnExecutor = Arc<
         + Sync,
 >;
 
+/// The final argument is this connection's explicit `probe_env.v1` offer.
+/// Do not infer it from a turn's capabilities or a previous connection.
 pub type WorkerAttachHandler = Arc<
     dyn Fn(
             TenantContext,
@@ -234,6 +254,7 @@ pub type WorkerAttachHandler = Arc<
             Option<String>,
             Option<String>,
             Option<String>,
+            bool,
         ) -> Pin<Box<dyn Future<Output = ()> + Send>>
         + Send
         + Sync,
@@ -300,10 +321,14 @@ impl AuthExchangeRequest {
 
 #[derive(Clone, Default)]
 pub struct GatewayHandlers {
+    /// Discover provider-default models only for slots reported by this tenant's vault.
+    pub mobile_models: Option<fn(&[String]) -> Vec<jcode_harness_api::ModelRouteInfo>>,
     pub turn_admission: Option<TurnAdmission>,
     pub turn_executor: Option<TurnExecutor>,
     pub worker_attach: Option<WorkerAttachHandler>,
-    /// Verifies a Jcode account token and returns the canonical `TenantId` for `POST /v1/auth/exchange`.
+    /// Deliberate laptop shares, never regular session workers.
+    pub mobile_device: Option<MobileDeviceHandler>,
+    /// Verifies a Jcode account token for grant exchange and live sandbox access.
     pub account_verifier: Option<AccountVerifier>,
     /// Triggered by authenticated `POST /v1/admin/reload` (e.g. from a GitHub Release webhook).
     pub reload_handler: Option<ReloadHandler>,
@@ -433,7 +458,7 @@ impl ServerlessGateway {
                         }
                     };
                     let _turn = idle.track(ctx.tenant_id().as_key(), &cp.session_id, true);
-                    match turns::resume_checkpoint(
+                    if let Err(error) = turns::resume_checkpoint(
                         ctx,
                         cp,
                         &executor,
@@ -442,14 +467,9 @@ impl ServerlessGateway {
                     )
                     .await
                     {
-                        Ok(turn) => recovery_metrics
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .session_usage
-                            .record(turn),
-                        Err(error) => crate::gateway::oplog::log(format!(
+                        crate::gateway::oplog::log(format!(
                             "gateway checkpoint recovery failed: {error:#}"
-                        )),
+                        ));
                     }
                 }
             });
@@ -535,6 +555,8 @@ async fn handle_request(
     let path = parts.next().unwrap_or("");
 
     let mut grant_token: Option<String> = None;
+    let mut turn_account = None;
+    let mut device_headers = mobile_device::Headers::default();
     let mut admin_token_hdr: Option<String> = None;
     let mut upgrade_proto: Option<String> = None;
     let mut workdir_header: Option<String> = None;
@@ -549,8 +571,9 @@ async fn handle_request(
     let mut turn_id_header: Option<String> = None;
     let mut supersede_stale_turn = None;
     let mut stream_turn = false;
-    let mut serving_model = false;
+    let mut receipts = response_usage::ReceiptHeaders::default();
     let mut migration = handoff::Headers::default();
+    let mut viewer = continuity::Viewer::default();
     let mut content_length: usize = 0;
     let mut header_count: usize = 0;
     loop {
@@ -584,7 +607,56 @@ async fn handle_request(
         if let Some((k, v)) = line.split_once(':') {
             let key = k.trim().to_ascii_lowercase();
             let val = v.trim();
-            if key == GRANT_HEADER {
+            if path == MOBILE_DEVICE_PATH && !device_headers.record(&key, val) {
+                return respond(
+                    &mut stream,
+                    "400 Bad Request",
+                    "text/plain",
+                    b"invalid device headers",
+                )
+                .await;
+            }
+            if key == "authorization" {
+                if method != "POST"
+                    || !(path == MOBILE_DEVICE_PATH
+                        || matches!(path, "/v1/mobile/turn" | "/v1/mobile/native-turn")
+                        || (path.starts_with("/v1/sessions/")
+                            && (path.ends_with("/turn") || path.ends_with("/scoped-turn"))))
+                {
+                    return respond(
+                        &mut stream,
+                        "400 Bad Request",
+                        "text/plain",
+                        b"unexpected authorization",
+                    )
+                    .await;
+                }
+                let Some(value) = val.strip_prefix("Bearer ").filter(|s| {
+                    turn_account.is_none()
+                        && !s.is_empty()
+                        && s.len() <= 4096
+                        && s.bytes().all(|b| b.is_ascii_graphic())
+                }) else {
+                    return respond(
+                        &mut stream,
+                        "400 Bad Request",
+                        "text/plain",
+                        b"invalid authorization",
+                    )
+                    .await;
+                };
+                turn_account = Some(SecretString::new(value));
+            } else if key.starts_with("x-jcode-continuity-") {
+                if !viewer.record(&key, val) {
+                    return respond(
+                        &mut stream,
+                        "400 Bad Request",
+                        "text/plain",
+                        b"invalid continuity header",
+                    )
+                    .await;
+                }
+            } else if key == GRANT_HEADER {
                 grant_token = Some(val.to_string());
             } else if key == ADMIN_TOKEN_HEADER {
                 admin_token_hdr = Some(val.to_string());
@@ -638,7 +710,13 @@ async fn handle_request(
             } else if key == STREAM_TURN_HEADER {
                 stream_turn = val == "1";
             } else if key == SERVING_MODEL_HEADER {
-                serving_model = val == "1";
+                receipts.serving_model = val == "1";
+            } else if key == "x-jcode-execution-environments" {
+                receipts.set_execution_environments(val);
+            } else if key == RESPONSE_USAGE_HEADER {
+                receipts.set_response_usage(val);
+            } else if key == SESSION_API_COST_HEADER {
+                receipts.set_session_api_cost(val);
             } else if key == "content-length" {
                 content_length = val.parse().unwrap_or(0);
             }
@@ -682,9 +760,23 @@ async fn handle_request(
     drop(reader);
 
     if method == "GET" && path == "/health" {
+        let sandbox = handlers.turn_executor.is_some() && handlers.account_verifier.is_some();
+        let capabilities = SERVER_SUPPORTED_CAPABILITIES
+            .iter()
+            .filter(|&&cap| match cap {
+                CAP_ENV_SANDBOX_V1 => sandbox,
+                CAP_MOBILE_DEVICE_V1 => {
+                    sandbox && handlers.mobile_models.is_some() && handlers.mobile_device.is_some()
+                }
+                CAP_MOBILE_CLOUD_V1 | CAP_NATIVE_CONTINUITY_V1 => {
+                    sandbox && handlers.mobile_models.is_some()
+                }
+                _ => true,
+            })
+            .collect::<Vec<_>>();
         let body = serde_json::json!({
             "ok": true,
-            "capabilities": SERVER_SUPPORTED_CAPABILITIES,
+            "capabilities": capabilities,
         })
         .to_string();
         return respond(&mut stream, "200 OK", "application/json", body.as_bytes()).await;
@@ -1205,6 +1297,28 @@ async fn handle_request(
         .unwrap_or_else(|e| e.into_inner())
         .tenants_seen
         .insert(tenant_id.as_key().to_string());
+    if path == MOBILE_DEVICE_PATH {
+        if method != "POST" || grant_provider != "worker" {
+            return respond(
+                &mut stream,
+                "403 Forbidden",
+                "text/plain",
+                b"device grant required",
+            )
+            .await;
+        }
+        drop(token);
+        return device_headers
+            .upgrade(
+                stream,
+                tenant_id,
+                turn_account,
+                grant_expires,
+                handlers,
+                metrics,
+            )
+            .await;
+    }
     // The client grant only proves who is calling. Turns can outlive it (the
     // client renews only when under a minute remains), so mid-turn Auth Proxy
     // calls used to fail with 403. Mint a gateway-internal grant that covers
@@ -1227,6 +1341,52 @@ async fn handle_request(
     };
 
     if method == "POST"
+        && matches!(
+            path,
+            "/v1/mobile/cloud" | "/v1/mobile/turn" | "/v1/mobile/native-turn"
+        )
+    {
+        let native = path == "/v1/mobile/native-turn";
+        if native
+            && (stream_turn
+                || migration.enabled
+                || migration.resume.is_some()
+                || supersede_stale_turn.is_some()
+                || viewer.revision.is_some()
+                || !capabilities_header.as_deref().is_some_and(|raw| {
+                    raw.split(',')
+                        .any(|cap| cap.trim() == CAP_NATIVE_CONTINUITY_V1)
+                }))
+        {
+            return respond(
+                &mut stream,
+                "400 Bad Request",
+                "text/plain",
+                b"invalid native submission headers",
+            )
+            .await;
+        }
+        return mobile_http::handle(
+            &mut stream,
+            &ctx,
+            &grant_provider,
+            &body,
+            handlers,
+            metrics,
+            (path != "/v1/mobile/cloud").then_some(mobile_http::Submission {
+                native,
+                account: turn_account,
+                inline_html: mobile_http::inline_html_requested(capabilities_header.as_deref()),
+                turn_id: turn_id_header,
+                stream: stream_turn,
+                client_version: version_header,
+                client_os: os_header,
+            }),
+        )
+        .await;
+    }
+
+    if method == "POST"
         && let Some(session) = path.strip_prefix("/v1/client-view/")
     {
         return client_view::receive(&mut stream, ctx.store(), session, &body, &metrics).await;
@@ -1247,6 +1407,18 @@ async fn handle_request(
     }
 
     if let Some(rest) = path.strip_prefix("/v1/sessions/") {
+        if let Some(id) = rest.strip_suffix("/continuity") {
+            return continuity::observe(
+                &mut stream,
+                &ctx,
+                &grant_provider,
+                method,
+                id,
+                viewer,
+                &metrics,
+            )
+            .await;
+        }
         if let Some((session_id, tail)) = rest.split_once("/turns/")
             && let Some(turn_id) = tail.strip_suffix("/result")
         {
@@ -1256,7 +1428,7 @@ async fn handle_request(
                 method,
                 session_id,
                 turn_id,
-                serving_model,
+                receipts,
                 &metrics,
             )
             .await;
@@ -1355,10 +1527,13 @@ async fn handle_request(
                 )
                 .await;
             };
+            let offers = |name: &str| {
+                capabilities_header
+                    .as_deref()
+                    .is_some_and(|caps| caps.split(',').any(|cap| cap.trim() == name))
+            };
             // Only on-demand clients promise not to reconnect automatically on EOF.
-            let idle = capabilities_header
-                .as_deref()
-                .is_some_and(|caps| caps.split(',').any(|cap| cap.trim() == CAP_IDLE_CLOSE_V1))
+            let idle = offers(CAP_IDLE_CLOSE_V1)
                 .then(|| {
                     metrics
                         .lock()
@@ -1397,6 +1572,7 @@ async fn handle_request(
                 workdir_header,
                 env_name_header,
                 client_env_header,
+                offers(CAP_PROBE_ENV_V1),
             );
             tokio::pin!(attached);
             if let (Some(idle), Some(socket)) = (idle, shutdown) {
@@ -1416,11 +1592,11 @@ async fn handle_request(
                 .worker_closed(connection);
             return Ok(());
         }
-        if let Some(session_id) = rest
-            .strip_suffix("/turn")
-            .or_else(|| rest.strip_suffix("/resume"))
+        if let Some((session_id, action)) = rest.rsplit_once('/')
+            && matches!(action, "turn" | "resume" | "scoped-turn" | "scoped-resume")
         {
-            if rest.ends_with("/resume") != migration.resume.is_some()
+            migration.requires_tool_scope = action.starts_with("scoped-");
+            if matches!(action, "resume" | "scoped-resume") != migration.resume.is_some()
                 || (migration.resume.is_some()
                     && (!migration.enabled
                         || turn_id_header.is_none()
@@ -1452,11 +1628,7 @@ async fn handle_request(
                 )
                 .await;
             }
-            let errors = turns::TurnErrorSink {
-                tenant: ctx.tenant_id().as_key(),
-                session: session_id,
-                metrics: &metrics,
-            };
+            let errors = turns::TurnErrorSink::new(&ctx, session_id, &metrics);
             if let Err(missing) =
                 check_capabilities(capabilities_header.as_deref(), &[CAP_TURNS_V1])
             {
@@ -1492,7 +1664,45 @@ async fn handle_request(
                     )
                     .await;
             }
+            // Unlike check_capabilities, a missing header never opts a legacy
+            // client in. Handoff resumes cannot acquire new workspace authority.
+            let sandbox_requested = migration.resume.is_none()
+                && capabilities_header.as_deref().is_some_and(|caps| {
+                    caps.split(',').any(|cap| cap.trim() == CAP_ENV_SANDBOX_V1)
+                });
+            // The request is the sole owner. Cloned contexts and cached tools
+            // carry only a Weak, including while awaiting admission or streaming.
+            let owner = turn_account.map(Arc::new);
+            let sandbox = match (sandbox_requested, owner.as_ref()) {
+                (false, None) => None,
+                (false, Some(_)) => {
+                    return errors
+                        .plain(&mut stream, "400 Bad Request", "unexpected authorization")
+                        .await;
+                }
+                (true, None) => {
+                    return errors
+                        .plain(&mut stream, "401 Unauthorized", "account required")
+                        .await;
+                }
+                (true, Some(account)) => {
+                    let Some(verify) = handlers
+                        .account_verifier
+                        .filter(|_| handlers.turn_executor.is_some())
+                    else {
+                        return errors
+                            .plain(&mut stream, "501 Not Implemented", "sandbox unavailable")
+                            .await;
+                    };
+                    Some(turns::SandboxAuth {
+                        account,
+                        verify,
+                        grant_provider: &grant_provider,
+                    })
+                }
+            };
             migration.grant_expires = grant_expires;
+            migration.expected_revision = viewer.revision;
             return handle_live_turn(
                 &mut stream,
                 &ctx,
@@ -1508,59 +1718,14 @@ async fn handle_request(
                 capabilities_header.as_deref().is_some_and(|caps| {
                     check_capabilities(Some(caps), &[CAP_TURN_RECOVERY_V1]).is_ok()
                 }),
+                receipts.include_usage(),
                 migration,
+                sandbox,
                 metrics,
             )
             .await;
         }
-        let session_id = rest;
-        if !valid_session_id(session_id) {
-            return respond(
-                &mut stream,
-                "400 Bad Request",
-                "text/plain",
-                b"invalid session id",
-            )
-            .await;
-        }
-        let rel = format!("sessions/{session_id}.json");
-        match method {
-            "PUT" => match ctx.store().write_scoped(&rel, &body) {
-                Ok(_) => {
-                    return respond(
-                        &mut stream,
-                        "200 OK",
-                        "application/json",
-                        br#"{"saved":true}"#,
-                    )
-                    .await;
-                }
-                Err(_) => {
-                    return respond(
-                        &mut stream,
-                        "500 Internal Server Error",
-                        "text/plain",
-                        b"write failed",
-                    )
-                    .await;
-                }
-            },
-            "GET" => match ctx.store().read_scoped(&rel) {
-                Ok(data) => return respond(&mut stream, "200 OK", "application/json", &data).await,
-                Err(_) => {
-                    return respond(&mut stream, "404 Not Found", "text/plain", b"not found").await;
-                }
-            },
-            _ => {
-                return respond(
-                    &mut stream,
-                    "405 Method Not Allowed",
-                    "text/plain",
-                    b"method not allowed",
-                )
-                .await;
-            }
-        }
+        return session_file::handle(&mut stream, &ctx, method, rest, &body).await;
     }
 
     respond(&mut stream, "404 Not Found", "text/plain", b"not found").await
