@@ -559,6 +559,17 @@ impl Agent {
         agent
     }
 
+    /// Intersect this agent's allowed tool set with a role/workflow allowlist.
+    /// Keeps the per-agent filter and the process-wide session tool policy in
+    /// sync so tool definitions and execution checks cannot diverge.
+    pub(crate) fn narrow_allowed_tools(&mut self, allowed: &HashSet<String>) {
+        match &mut self.allowed_tools {
+            Some(existing) => existing.retain(|name| allowed.contains(name)),
+            None => self.allowed_tools = Some(allowed.clone()),
+        }
+        crate::tool::narrow_session_tool_policy(&self.session.id, allowed);
+    }
+
     fn seed_compaction_from_session(&mut self) {
         logging::info(&format!(
             "seed_compaction_from_session: session has {} messages",

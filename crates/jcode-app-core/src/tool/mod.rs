@@ -213,6 +213,24 @@ pub(crate) fn install_creation_ceiling(session_id: &str, names: Option<&[String]
     }
 }
 
+/// Intersect an already-registered session's tool policy with `allowed`.
+/// Used by role-based swarm workers to enforce read-only / verify / no-nesting
+/// boundaries after the Agent is constructed with its normal config selection.
+pub(crate) fn narrow_session_tool_policy(session_id: &str, allowed: &HashSet<String>) {
+    let mut policies = SESSION_TOOL_POLICIES
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(policy) = policies.get_mut(session_id) {
+        if let Some(existing) = policy.allowed_tools.as_mut() {
+            existing.retain(|name| allowed.contains(name));
+        } else {
+            policy.allowed_tools = Some(allowed.clone());
+        }
+        let narrowed = policy.allowed_tools.clone();
+        policy.creation_ceiling = narrowed;
+    }
+}
+
 pub(crate) fn creation_allows(session_id: &str, name: &str) -> bool {
     let policies = SESSION_TOOL_POLICIES
         .read()

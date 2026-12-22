@@ -756,10 +756,11 @@ impl Endpoint {
                 initial_message,
                 model,
                 working_dir,
+                role,
                 ..
             } => {
                 self.check(&session_id, true)?;
-                ensure!(model.is_none() && working_dir.is_none(), SPAWN_INHERITANCE);
+                ensure!(model.is_none() && working_dir.is_none() && role.is_none(), SPAWN_INHERITANCE);
                 let new_session_id = self.spawn(
                     label.context("label required")?,
                     lane_id.context("lane required")?,

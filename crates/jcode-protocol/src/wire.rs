@@ -774,6 +774,11 @@ pub enum Request {
         /// otherwise derived from the first line of `initial_message`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         label: Option<String>,
+        /// Optional configured workflow role name. The server resolves the
+        /// role's model, effort, and tool access from `[agents.orchestration.roles]`;
+        /// role spawns run inline/headless so access restrictions can be enforced.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        role: Option<String>,
     },
 
     /// List models/routes available for spawning swarm agents

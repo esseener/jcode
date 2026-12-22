@@ -49,6 +49,7 @@ pub(super) async fn create_headless_session(
     mcp_pool: Option<Arc<crate::mcp::SharedMcpPool>>,
     report_back_to_session_id: Option<String>,
     memory_scope: HeadlessMemoryScope,
+    role_access: Option<crate::config::OrchestrationRoleAccess>,
 ) -> Result<String> {
     let _runtime_activity = crate::runtime_activity::global().try_enter()?;
     let memory_enabled = crate::config::config().features.memory;
@@ -87,12 +88,22 @@ pub(super) async fn create_headless_session(
     let working_dir_string = working_dir
         .as_ref()
         .map(|dir| dir.to_string_lossy().into_owned());
+    let role_allowed = match role_access {
+        Some(access) => {
+            let names: HashSet<String> = registry.tool_names().await.into_iter().collect();
+            Some(orchestration_role_allowed_tools(access, &names))
+        }
+        None => None,
+    };
     let mut new_agent = Agent::new_with_parent_and_initial_working_dir(
         Arc::clone(&provider),
         registry,
         working_dir_string.as_deref(),
         report_back_to_session_id.clone(),
     );
+    if let Some(allowed) = role_allowed.as_ref() {
+        new_agent.narrow_allowed_tools(allowed);
+    }
     new_agent.set_memory_enabled(memory_enabled);
     // Inline swarm mode renders a live gallery of worker viewports in the
     // coordinator TUI; enable the per-agent output tap so this worker streams a
@@ -350,6 +361,54 @@ pub(super) async fn register_headless_session(
     Ok((swarm_id, friendly_name))
 }
 
+/// Intersect the registry's tool names with the configured access boundary for
+/// a workflow role. Every role worker is forbidden from spawning nested agents
+/// or scheduling background orchestration, regardless of access level.
+pub(crate) fn orchestration_role_allowed_tools(
+    access: crate::config::OrchestrationRoleAccess,
+    names: &HashSet<String>,
+) -> HashSet<String> {
+    use crate::config::OrchestrationRoleAccess;
+    let read_only: &[&str] = &[
+        "read",
+        "agentgrep",
+        "todo",
+        "conversation_search",
+        "session_search",
+        "webfetch",
+        "websearch",
+        "jcode_docs",
+        "clock",
+    ];
+    let verify_extra: &[&str] = &["bash"];
+    let worker_denied: &[&str] = &[
+        "swarm",
+        "task",
+        "subagent",
+        "schedule",
+        "schedule_ambient",
+        "end_ambient_cycle",
+        "selfdev",
+        "desktop_selfdev",
+        "applet",
+        "codemode",
+    ];
+    let mut allowed = HashSet::new();
+    for name in names {
+        let permitted = match access {
+            OrchestrationRoleAccess::ReadOnly => read_only.contains(&name.as_str()),
+            OrchestrationRoleAccess::Verify => {
+                read_only.contains(&name.as_str()) || verify_extra.contains(&name.as_str())
+            }
+            OrchestrationRoleAccess::Edit => !worker_denied.contains(&name.as_str()),
+        };
+        if permitted {
+            allowed.insert(name.clone());
+        }
+    }
+    allowed
+}
+
 /// Whether a resolved provider model satisfies a requested model id.
 ///
 /// Routes legitimately canonicalize ids (dated aliases, `[1m]`/`[web]` suffixes,
@@ -416,5 +475,56 @@ mod tests {
             "deepseek-v4-flash"
         ));
         assert!(!models_are_equivalent("gpt-5.6-sol", "gpt-5.5"));
+    }
+}
+
+#[cfg(test)]
+mod orchestration_role_tool_tests {
+    use super::orchestration_role_allowed_tools;
+    use crate::config::OrchestrationRoleAccess;
+    use std::collections::HashSet;
+
+    fn names() -> HashSet<String> {
+        [
+            "read", "agentgrep", "write", "edit", "apply_patch", "bash", "swarm", "todo",
+            "schedule", "codemode", "webfetch",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect()
+    }
+
+    #[test]
+    fn read_only_role_removes_mutation_command_and_nesting_tools() {
+        let allowed = orchestration_role_allowed_tools(OrchestrationRoleAccess::ReadOnly, &names());
+        assert!(allowed.contains("read"));
+        assert!(allowed.contains("agentgrep"));
+        assert!(allowed.contains("todo"));
+        assert!(allowed.contains("webfetch"));
+        for denied in ["write", "edit", "apply_patch", "bash", "swarm", "schedule", "codemode"] {
+            assert!(!allowed.contains(denied), "read_only must not allow {denied}");
+        }
+    }
+
+    #[test]
+    fn verify_role_allows_bash_but_not_editing_or_nesting() {
+        let allowed = orchestration_role_allowed_tools(OrchestrationRoleAccess::Verify, &names());
+        assert!(allowed.contains("read"));
+        assert!(allowed.contains("bash"));
+        assert!(!allowed.contains("write"));
+        assert!(!allowed.contains("edit"));
+        assert!(!allowed.contains("apply_patch"));
+        assert!(!allowed.contains("swarm"));
+    }
+
+    #[test]
+    fn edit_role_keeps_implementation_tools_but_blocks_nested_orchestration() {
+        let allowed = orchestration_role_allowed_tools(OrchestrationRoleAccess::Edit, &names());
+        for kept in ["read", "write", "edit", "apply_patch", "bash", "todo"] {
+            assert!(allowed.contains(kept), "edit role should keep {kept}");
+        }
+        for denied in ["swarm", "schedule", "codemode"] {
+            assert!(!allowed.contains(denied), "edit role must not allow {denied}");
+        }
     }
 }

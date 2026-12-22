@@ -271,6 +271,7 @@ async fn spawn_assignment_session(ctx: &ToolContext, params: &CommunicateInput) 
         effort: None,
         label: None,
         lane_id: None,
+        role: None,
     };
 
     match send_request(spawn_request).await {
@@ -514,13 +515,67 @@ impl CommunicateTool {
         const BASE_DESCRIPTION: &str =
             "Coordinate agents: spawn todo-lane workers and exchange messages.";
         let swarm_prompt = crate::prompt::load_swarm_prompt(working_dir);
-        let description = if swarm_prompt.is_empty() {
+        let mut description = if swarm_prompt.is_empty() {
             BASE_DESCRIPTION.to_string()
         } else {
             format!("{BASE_DESCRIPTION}\n\nSwarm prompt:\n{swarm_prompt}")
         };
+        if let Some(role_prompt) = configured_orchestration_roles_prompt() {
+            description.push_str("\n\n");
+            description.push_str(&role_prompt);
+        }
         Self { description }
     }
+}
+
+fn configured_orchestration_roles() -> Vec<(String, crate::config::OrchestrationRoleConfig)> {
+    crate::config::config()
+        .agents
+        .orchestration
+        .roles
+        .iter()
+        .map(|(name, role)| (name.clone(), role.clone()))
+        .collect()
+}
+
+/// User-configurable workflow roles rendered into the swarm tool description.
+/// No role names or model ids are hardcoded here: the manager only sees the
+/// roles currently defined under `[agents.orchestration.roles]`.
+fn configured_orchestration_roles_prompt() -> Option<String> {
+    let roles = configured_orchestration_roles();
+    if roles.is_empty() {
+        return None;
+    }
+    let mut out = String::from(
+        "## Workflow roles\n\
+These roles are configured by the user under [agents.orchestration.roles]. To run a worker in a role, pass role=\"<name>\" with action=\"spawn\" (or a task assignment that spawns); do not pass model or effort with it. The role selects its configured model, reasoning effort, and tool access. When roles are listed below, prefer them for delegated work instead of inventing model names in prompts.",
+    );
+    for (name, role) in roles {
+        let model = role
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or("inherit (swarm_model/coordinator)");
+        let effort = role
+            .effort
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .unwrap_or("inherit (swarm_effort)");
+        let description = role
+            .description
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(|value| format!(" — {value}"))
+            .unwrap_or_default();
+        out.push_str(&format!(
+            "\n- {name} [access={}] model={model} effort={effort}{description}",
+            role.access.as_str()
+        ));
+    }
+    Some(out)
 }
 
 /// Swarm actions advertised to models. Real usage is dominated by messaging,
@@ -808,6 +863,15 @@ impl Tool for CommunicateTool {
         // initial_message remain accepted by execute for older callers.
         // required_spawn_label checks spawn's conditional requirement locally,
         // before dispatch, without repeating the action enum in schema branches.
+
+        let roles = configured_orchestration_roles();
+        if !roles.is_empty() {
+            schema["properties"]["role"] = json!({
+                "type": "string",
+                "enum": roles.iter().map(|(name, _)| name.clone()).collect::<Vec<_>>(),
+                "description": "spawn: optional configured workflow role. Selects that role's configured model, effort, and tool access. Do not pass model or effort together with role. Roles are user configuration; never invent a role or model name."
+            });
+        }
 
         apply_swarm_model_policy(&mut schema, &crate::config::config().agents);
         schema
@@ -1269,6 +1333,40 @@ impl Tool for CommunicateTool {
 
             "spawn" => {
                 let label = params.required_spawn_label()?;
+                let role = params
+                    .role
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|role| !role.is_empty())
+                    .map(str::to_string);
+                if let Some(role_name) = role.as_deref() {
+                    let agents = &crate::config::config().agents;
+                    if agents.orchestration_role(role_name).is_none() {
+                        let configured = agents.orchestration_role_names();
+                        anyhow::bail!(
+                            "Unknown workflow role '{}'. Configured roles: {}",
+                            role_name,
+                            if configured.is_empty() {
+                                "(none)".to_string()
+                            } else {
+                                configured.join(", ")
+                            }
+                        );
+                    }
+                    if params
+                        .model
+                        .as_deref()
+                        .is_some_and(|model| !model.trim().is_empty())
+                        || params
+                            .effort
+                            .as_deref()
+                            .is_some_and(|effort| !effort.trim().is_empty())
+                    {
+                        anyhow::bail!(
+                            "Do not pass model or effort together with a workflow role; edit the role in config.toml instead."
+                        );
+                    }
+                }
                 // Every spawned worker owns one lane in the coordinator's todo
                 // list: the lane named `label` in `phase` (default: the active
                 // phase). When it does not exist it is created with one todo
@@ -1289,13 +1387,22 @@ impl Tool for CommunicateTool {
                     initial_message: prompt,
                     request_nonce: None,
                     spawn_mode: params.spawn_mode.clone(),
-                    model: params.model.clone(),
+                    model: if role.is_some() {
+                        None
+                    } else {
+                        params.model.clone()
+                    },
                     // Worker effort is not agent-controlled: only trusted
                     // `Direct`-mode callers may set it; `AgentTurn` calls
                     // get `None` and the server applies `agents.swarm_effort`.
-                    effort: direct_spawn_effort(&ctx, params.effort.as_deref()),
+                    effort: if role.is_some() {
+                        None
+                    } else {
+                        direct_spawn_effort(&ctx, params.effort.as_deref())
+                    },
                     label: Some(label),
                     lane_id: Some(lane_id.clone()),
+                    role,
                 };
 
                 match send_request(request).await {

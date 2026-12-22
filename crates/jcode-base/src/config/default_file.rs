@@ -685,6 +685,34 @@ swarm_model_allowlist = []
 # Env override: JCODE_SWARM_EFFORT
 # swarm_effort = "low"
 #
+# Workflow roles (optional). Define any roles you want under
+# [agents.orchestration.roles.<name>] and the orchestrator can select one with
+# the swarm tool's `role` parameter. Role names and models are user config;
+# nothing is hardcoded in prompts. `model` omitted or "inherit"/"coordinator"
+# falls back to the swarm model / coordinator; `effort` omitted falls back to
+# agents.swarm_effort. `access` is "edit" (default), "verify" (read + run
+# commands, no edits), or "read_only" (read-only research/review).
+# Role workers always run inline/headless and cannot spawn nested agents.
+#
+# Example:
+# [agents.orchestration.roles.scout]
+# model = "<provider>/<cheap-fast-model>"
+# effort = "low"
+# access = "read_only"
+# description = "Fast read-only codebase and docs recon"
+#
+# [agents.orchestration.roles.builder]
+# model = "<provider>/<capable-worker-model>"
+# effort = "high"
+# access = "edit"
+# description = "Bounded implementation and verification"
+#
+# [agents.orchestration.roles.reviewer]
+# model = "<provider>/<reasoning-review-model>"
+# effort = "xhigh"
+# access = "verify"
+# description = "Read-only diff review and test verification"
+#
 # Root model reasoning while /effort swarm is selected. Independent of worker
 # swarm_effort. Supported levels: none|minimal|low|medium|high|xhigh|max.
 # Unset/invalid = low. Providers map unsupported levels to their supported range.

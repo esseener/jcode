@@ -361,6 +361,7 @@ pub(super) async fn spawn_swarm_agent(
     requested_model: Option<String>,
     requested_effort: Option<String>,
     label: Option<String>,
+    role: Option<String>,
     sessions: &SessionAgents,
     global_session_id: &Arc<RwLock<String>>,
     provider_template: &Arc<dyn Provider>,
@@ -376,9 +377,67 @@ pub(super) async fn spawn_swarm_agent(
     client_connections: &ClientConnections,
 ) -> anyhow::Result<String> {
     let agents_config = &crate::config::config().agents;
-    agents_config
-        .validate_swarm_model_request(requested_model.as_deref())
-        .map_err(anyhow::Error::msg)?;
+    let workflow_role = match role
+        .as_deref()
+        .map(str::trim)
+        .filter(|role_name| !role_name.is_empty())
+    {
+        Some(role_name) => Some((
+            role_name.to_string(),
+            agents_config
+                .orchestration_role(role_name)
+                .cloned()
+                .ok_or_else(|| {
+                    let configured = agents_config.orchestration_role_names();
+                    anyhow::anyhow!(
+                        "Unknown workflow role '{}'. Configured roles: {}",
+                        role_name,
+                        if configured.is_empty() {
+                            "(none)".to_string()
+                        } else {
+                            configured.join(", ")
+                        }
+                    )
+                })?,
+        )),
+        None => None,
+    };
+    if workflow_role.is_some() {
+        // A role owns its model, effort, and tool access. Reject per-call
+        // overrides instead of silently letting them bypass role routing.
+        if requested_model
+            .as_deref()
+            .is_some_and(|model| !model.trim().is_empty())
+            || requested_effort
+                .as_deref()
+                .is_some_and(|effort| !effort.trim().is_empty())
+        {
+            anyhow::bail!(
+                "Do not pass model or effort together with a workflow role; update the role in config.toml instead."
+            );
+        }
+    } else {
+        agents_config
+            .validate_swarm_model_request(requested_model.as_deref())
+            .map_err(anyhow::Error::msg)?;
+    }
+    let role_model = workflow_role
+        .as_ref()
+        .and_then(|(_, config)| config.model.as_deref())
+        .map(str::trim)
+        .filter(|model| !model.is_empty())
+        .map(str::to_string);
+    let role_effort = workflow_role
+        .as_ref()
+        .and_then(|(_, config)| config.effort.as_deref())
+        .map(str::trim)
+        .filter(|effort| !effort.is_empty())
+        .map(str::to_string);
+    let role_access = workflow_role
+        .as_ref()
+        .map(|(_, config)| config.access);
+    let role_name = workflow_role.as_ref().map(|(name, _)| name.clone());
+    let effective_requested_model = role_model.or(requested_model);
     let resolved_working_dir =
         resolve_spawn_working_dir(working_dir, req_session_id, sessions, swarm_members).await;
     let coordinator = resolve_coordinator_spawn_identity(req_session_id, sessions).await;
@@ -390,20 +449,27 @@ pub(super) async fn spawn_swarm_agent(
         client_terminal_env_for_session(req_session_id, client_connections).await;
     let configured_swarm_model =
         session_swarm_model(req_session_id, sessions, agents_config.swarm_model.clone()).await;
-    let resolved_spawn_mode = resolve_swarm_spawn_mode(spawn_mode, agents_config.swarm_spawn_mode);
+    // Role workers run inline/headless so their configured tool-access boundary
+    // can be enforced on the in-process agent.
+    let resolved_spawn_mode = if workflow_role.is_some() {
+        SwarmSpawnMode::Inline
+    } else {
+        resolve_swarm_spawn_mode(spawn_mode, agents_config.swarm_spawn_mode)
+    };
     let selection = resolve_swarm_spawn_selection(
-        requested_model.clone(),
+        effective_requested_model.clone(),
         configured_swarm_model.clone(),
         &coordinator,
     );
     let spawn_effort = resolve_swarm_spawn_effort(
-        requested_effort.as_deref(),
+        role_effort.as_deref().or(requested_effort.as_deref()),
         agents_config.swarm_effort.as_deref(),
     );
     crate::logging::info(&format!(
-        "Swarm spawn model resolution: requested_model={:?} requested_effort={:?} configured_swarm_effort={:?} configured_swarm_model={:?} coordinator_model={:?} coordinator_provider_key={:?} coordinator_route={:?} -> spawn_model={:?} spawn_provider_key={:?} spawn_route={:?}",
-        requested_model,
-        requested_effort,
+        "Swarm spawn model resolution: role={:?} requested_model={:?} requested_effort={:?} configured_swarm_effort={:?} configured_swarm_model={:?} coordinator_model={:?} coordinator_provider_key={:?} coordinator_route={:?} -> spawn_model={:?} spawn_provider_key={:?} spawn_route={:?}",
+        role_name,
+        effective_requested_model,
+        role_effort.as_deref().or(requested_effort.as_deref()),
         agents_config.swarm_effort,
         configured_swarm_model,
         coordinator.model,
@@ -493,6 +559,7 @@ pub(super) async fn spawn_swarm_agent(
                 Some(Arc::clone(mcp_pool)),
                 Some(req_session_id.to_string()),
                 super::headless::HeadlessMemoryScope::RealProject,
+                role_access,
             )
             .await
             .and_then(|result_json| {
@@ -672,6 +739,7 @@ pub(super) async fn handle_comm_spawn(
     model: Option<String>,
     effort: Option<String>,
     label: Option<String>,
+    role: Option<String>,
     client_event_tx: &mpsc::UnboundedSender<ServerEvent>,
     sessions: &SessionAgents,
     global_session_id: &Arc<RwLock<String>>,
@@ -732,6 +800,7 @@ pub(super) async fn handle_comm_spawn(
             effort.clone().unwrap_or_default(),
             model.clone().unwrap_or_default(),
             label.clone().unwrap_or_default(),
+            role.clone().unwrap_or_default(),
         ],
     );
     let Some(mutation_state) = begin_or_replay(
@@ -757,6 +826,7 @@ pub(super) async fn handle_comm_spawn(
         model,
         effort,
         label,
+        role,
         sessions,
         global_session_id,
         provider_template,

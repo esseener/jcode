@@ -719,6 +719,103 @@ pub struct AgentsConfig {
     /// Env override: `JCODE_SWARM_STALL_NUDGE`.
     #[serde(default)]
     pub swarm_stall_nudge: bool,
+    /// User-defined workflow roles for swarm workers. Role names, models,
+    /// efforts, and tool access are all configuration; no model names are
+    /// hardcoded in the orchestration workflow.
+    #[serde(default, skip_serializing_if = "OrchestrationConfig::is_empty")]
+    pub orchestration: OrchestrationConfig,
+}
+
+/// Tool access granted to a worker spawned with a workflow role.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum OrchestrationRoleAccess {
+    /// Can read, edit, and run project tools (never spawn nested workers).
+    #[default]
+    Edit,
+    /// Read-only research/review; mutating and command tools are removed.
+    ReadOnly,
+    /// Read and run verification commands, but no file-editing tools.
+    Verify,
+}
+
+impl OrchestrationRoleAccess {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Edit => "edit",
+            Self::ReadOnly => "read_only",
+            Self::Verify => "verify",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "edit" | "write" => Some(Self::Edit),
+            "read_only" | "read-only" | "readonly" => Some(Self::ReadOnly),
+            "verify" | "verify_only" | "verify-only" => Some(Self::Verify),
+            _ => None,
+        }
+    }
+}
+
+/// One configured workflow role. `model` and `effort` are optional overrides:
+/// unset (or the inherit sentinels) falls back to the swarm defaults.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct OrchestrationRoleConfig {
+    /// Model id or route string; unset / "inherit" / "coordinator" inherits
+    /// the configured swarm model or the coordinator's model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Reasoning effort for workers spawned in this role; unset falls back to
+    /// `agents.swarm_effort`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
+    /// Tool access for workers spawned in this role.
+    pub access: OrchestrationRoleAccess,
+    /// Optional one-line description shown to the orchestrator.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+impl Default for OrchestrationRoleConfig {
+    fn default() -> Self {
+        Self {
+            model: None,
+            effort: None,
+            access: OrchestrationRoleAccess::Edit,
+            description: None,
+        }
+    }
+}
+
+/// Configurable orchestration workflow roles (`[agents.orchestration.roles.<name>]`).
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct OrchestrationConfig {
+    pub roles: BTreeMap<String, OrchestrationRoleConfig>,
+}
+
+impl OrchestrationConfig {
+    pub fn is_empty(&self) -> bool {
+        self.roles.is_empty()
+    }
+}
+
+impl AgentsConfig {
+    /// Configured workflow role lookup.
+    pub fn orchestration_role(&self, name: &str) -> Option<&OrchestrationRoleConfig> {
+        let name = name.trim();
+        if name.is_empty() {
+            return None;
+        }
+        self.orchestration.roles.get(name)
+    }
+
+    /// Configured workflow role names in stable config order.
+    pub fn orchestration_role_names(&self) -> Vec<String> {
+        self.orchestration.roles.keys().cloned().collect()
+    }
 }
 
 fn default_swarm_stall_after_secs() -> u64 {
@@ -1668,5 +1765,59 @@ mod exhausted_usage_failover_tests {
             manual.cross_provider_failover,
             CrossProviderFailoverMode::Manual
         );
+    }
+}
+
+#[cfg(test)]
+mod orchestration_config_tests {
+    use super::*;
+
+    #[test]
+    fn orchestration_roles_are_fully_config_driven() {
+        let cfg: AgentsConfig = serde_json::from_str(
+            r#"{
+                "orchestration": {
+                    "roles": {
+                        "recon": {"model": "provider/model-a", "effort": "low", "access": "read_only", "description": "read-only recon"},
+                        "builder": {"model": "provider/model-b", "effort": "high"},
+                        "reviewer": {"access": "verify"}
+                    }
+                }
+            }"#,
+        )
+        .expect("orchestration roles parse");
+        assert_eq!(cfg.orchestration_role_names(), vec!["builder", "recon", "reviewer"]);
+        let recon = cfg.orchestration_role("recon").expect("recon role");
+        assert_eq!(recon.model.as_deref(), Some("provider/model-a"));
+        assert_eq!(recon.effort.as_deref(), Some("low"));
+        assert_eq!(recon.access, OrchestrationRoleAccess::ReadOnly);
+        assert_eq!(recon.description.as_deref(), Some("read-only recon"));
+        let builder = cfg.orchestration_role("builder").expect("builder role");
+        assert_eq!(builder.access, OrchestrationRoleAccess::Edit);
+        let reviewer = cfg.orchestration_role("reviewer").expect("reviewer role");
+        assert_eq!(reviewer.access, OrchestrationRoleAccess::Verify);
+        assert!(reviewer.model.is_none());
+        assert!(cfg.orchestration_role(" ").is_none());
+        assert!(cfg.orchestration_role("missing").is_none());
+    }
+
+    #[test]
+    fn empty_orchestration_is_omitted_from_serialization() {
+        let cfg = AgentsConfig::default();
+        assert!(cfg.orchestration.is_empty());
+        let value = serde_json::to_value(&cfg).unwrap();
+        assert!(value.get("orchestration").is_none());
+    }
+
+    #[test]
+    fn orchestration_access_aliases_parse() {
+        assert_eq!(OrchestrationRoleAccess::parse("read_only"), Some(OrchestrationRoleAccess::ReadOnly));
+        assert_eq!(OrchestrationRoleAccess::parse("readonly"), Some(OrchestrationRoleAccess::ReadOnly));
+        assert_eq!(OrchestrationRoleAccess::parse("verify"), Some(OrchestrationRoleAccess::Verify));
+        assert_eq!(OrchestrationRoleAccess::parse("write"), Some(OrchestrationRoleAccess::Edit));
+        assert_eq!(OrchestrationRoleAccess::parse("unknown"), None);
+        assert_eq!(OrchestrationRoleAccess::ReadOnly.as_str(), "read_only");
+        assert_eq!(OrchestrationRoleAccess::Verify.as_str(), "verify");
+        assert_eq!(OrchestrationRoleAccess::Edit.as_str(), "edit");
     }
 }
