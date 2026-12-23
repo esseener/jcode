@@ -834,16 +834,28 @@ impl Agent {
         // in Swarm mode. In a normal single-agent chat the model must not be
         // told to decompose and delegate every task merely because the tool is
         // registered.
-        let swarm_mode = self.session.reasoning_effort.as_deref() == Some("swarm")
-            || self.provider.reasoning_effort().as_deref() == Some("swarm");
+        let swarm_mode = self
+            .session
+            .reasoning_effort
+            .as_deref()
+            .is_some_and(crate::prompt::is_swarm_effort)
+            || self
+                .provider
+                .reasoning_effort()
+                .as_deref()
+                .is_some_and(crate::prompt::is_swarm_effort);
         if !jarvis_root
-            && !swarm_mode
             && let Some(swarm) = tools.iter_mut().find(|tool| tool.name == "swarm")
-            && (swarm.description.contains("You are oiio's")
-                || swarm.description.contains("## Workflow roles"))
         {
-            swarm.description =
-                "Coordinate agents: spawn todo-lane workers and exchange messages.".to_string();
+            if swarm_mode {
+                let working_dir = self.session.working_dir.as_deref().map(std::path::Path::new);
+                swarm.description = crate::tool::CommunicateTool::build_description(working_dir);
+            } else if swarm.description.contains("You are oiio's")
+                || swarm.description.contains("## Workflow roles")
+            {
+                swarm.description =
+                    "Coordinate agents: spawn todo-lane workers and exchange messages.".to_string();
+            }
         }
         if enabled.is_none() && !self.disabled_tools.is_empty() {
             tools.retain(|tool| {

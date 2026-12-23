@@ -427,10 +427,29 @@ impl Agent {
 
     pub fn set_reasoning_effort(&mut self, effort: &str) -> Result<Option<String>> {
         let prev_model = self.provider.model();
+        let prev_swarm = self
+            .session
+            .reasoning_effort
+            .as_deref()
+            .is_some_and(crate::prompt::is_swarm_effort)
+            || self
+                .provider
+                .reasoning_effort()
+                .as_deref()
+                .is_some_and(crate::prompt::is_swarm_effort);
         self.provider.set_reasoning_effort(effort)?;
         self.reasoning_effort_user_override = true;
         let current = self.provider.reasoning_effort();
         self.session.reasoning_effort = current.clone();
+        let now_swarm = current
+            .as_deref()
+            .is_some_and(crate::prompt::is_swarm_effort);
+        if prev_swarm != now_swarm {
+            // Swarm mode toggles the orchestrator prompt and workflow-role
+            // contract embedded in the `swarm` tool description; unlock the
+            // frozen tool snapshot so the next turn immediately reflects it.
+            self.unlock_tools();
+        }
         let new_model = self.provider.model();
         if new_model != prev_model {
             self.session.model = Some(self.provider_model());

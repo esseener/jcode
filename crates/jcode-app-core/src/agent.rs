@@ -570,6 +570,12 @@ impl Agent {
         crate::tool::narrow_session_tool_policy(&self.session.id, allowed);
     }
 
+    pub(crate) fn set_orchestration_role(&mut self, role: Option<String>) {
+        self.session.orchestration_role = role
+            .map(|r| r.trim().to_string())
+            .filter(|r| !r.is_empty());
+    }
+
     fn seed_compaction_from_session(&mut self) {
         logging::info(&format!(
             "seed_compaction_from_session: session has {} messages",

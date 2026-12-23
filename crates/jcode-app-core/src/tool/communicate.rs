@@ -511,7 +511,7 @@ impl CommunicateTool {
         Self::new_for_working_dir(None)
     }
 
-    fn new_for_working_dir(working_dir: Option<&std::path::Path>) -> Self {
+    pub(crate) fn build_description(working_dir: Option<&std::path::Path>) -> String {
         const BASE_DESCRIPTION: &str =
             "Coordinate agents: spawn todo-lane workers and exchange messages.";
         let swarm_prompt = crate::prompt::load_swarm_prompt(working_dir);
@@ -524,7 +524,13 @@ impl CommunicateTool {
             description.push_str("\n\n");
             description.push_str(&role_prompt);
         }
-        Self { description }
+        description
+    }
+
+    fn new_for_working_dir(working_dir: Option<&std::path::Path>) -> Self {
+        Self {
+            description: Self::build_description(working_dir),
+        }
     }
 }
 

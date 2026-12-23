@@ -384,11 +384,15 @@ impl Provider for AntigravityProvider {
                 )
             })?;
         let target_effort = if requested == "swarm" {
-            available
-                .iter()
-                .rev()
-                .copied()
-                .find(|candidate| *candidate != "swarm")
+            jcode_base::prompt::swarm_root_reasoning_effort(&requested)
+                .filter(|candidate| available.iter().any(|entry| entry == candidate))
+                .or_else(|| {
+                    available
+                        .iter()
+                        .rev()
+                        .copied()
+                        .find(|candidate| *candidate != "swarm")
+                })
                 .context("Antigravity swarm mode requires a sibling effort model")?
         } else {
             requested.as_str()

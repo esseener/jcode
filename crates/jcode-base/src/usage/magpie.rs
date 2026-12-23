@@ -21,7 +21,6 @@ const MAGPIE_DEFERRED_REFRESH_AGE_SECS: u64 = 300;
 const MAGPIE_MAX_REFRESH_TARGETS: usize = 3;
 const MAGPIE_DEFAULT_PORT: u16 = 3425;
 const MAX_NOTICE_CHARS: usize = 160;
-const FORCE_REFRESH_ENV: &str = "JCODE_USAGE_FORCE_REFRESH";
 const DEFERRED_CACHE_NOTICE: &str = "Cached by Magpie (deferred read); click Refresh to update.";
 
 #[derive(Debug, Clone)]
@@ -337,14 +336,7 @@ fn fallback_activity_reports(endpoint: &MagpieEndpoint) -> Vec<ProviderUsage> {
 }
 
 fn force_refresh_enabled() -> bool {
-    jcode_env::var(FORCE_REFRESH_ENV)
-        .ok()
-        .is_some_and(|value| {
-            matches!(
-                value.trim().to_ascii_lowercase().as_str(),
-                "1" | "true" | "yes" | "on"
-            )
-        })
+    super::usage_force_refresh_enabled()
 }
 
 fn parse_rfc3339_unix_secs(raw: Option<&str>) -> Option<u64> {
@@ -365,9 +357,16 @@ fn magpie_refresh_targets(
     now_unix_secs: u64,
     force_refresh: bool,
 ) -> Vec<(String, Option<String>)> {
-    let mut targets: Vec<(String, Option<String>)> = Vec::new();
+    struct Candidate {
+        provider: String,
+        user: Option<String>,
+        priority: u8,
+        age_secs: u64,
+        order: usize,
+    }
+    let mut candidates: Vec<Candidate> = Vec::new();
     let mut seen: HashSet<(String, String)> = HashSet::new();
-    for entry in entries {
+    for (order, entry) in entries.iter().enumerate() {
         let provider = entry.provider.trim();
         if provider.is_empty() {
             continue;
@@ -381,14 +380,19 @@ fn magpie_refresh_targets(
         {
             continue;
         }
+        let age_secs = entry_snapshot_age_secs(entry, now_unix_secs).unwrap_or(u64::MAX);
         let eligible = if force_refresh {
             entry.read_deferred || entry.read_when_asked || entry.as_of.is_some()
         } else {
-            entry.last
-                && entry.read_deferred
+            // Background polls refresh stale deferred snapshots that Magpie
+            // marked safe to read when asked, whether or not this entry is
+            // the currently-served (`last`) one: providers such as
+            // OpenCode Go may omit `last`, and gating on it left their
+            // deferred placeholders stale forever. Priority ordering below
+            // still spends the bounded refresh slots on `last` entries first.
+            entry.read_deferred
                 && entry.read_when_asked
-                && entry_snapshot_age_secs(entry, now_unix_secs)
-                    .is_none_or(|age| age >= MAGPIE_DEFERRED_REFRESH_AGE_SECS)
+                && age_secs >= MAGPIE_DEFERRED_REFRESH_AGE_SECS
         };
         if !eligible {
             continue;
@@ -403,14 +407,36 @@ fn magpie_refresh_targets(
             provider.to_ascii_lowercase(),
             user.as_deref().unwrap_or_default().to_ascii_lowercase(),
         );
-        if seen.insert(dedup_key) {
-            targets.push((provider.to_string(), user));
-            if targets.len() >= MAGPIE_MAX_REFRESH_TARGETS {
-                break;
-            }
+        if !seen.insert(dedup_key) {
+            continue;
         }
+        let priority = match (entry.last, entry.read_deferred, entry.read_when_asked) {
+            (true, true, _) => 100,
+            (false, true, true) => 80,
+            (false, true, false) => 70,
+            (_, false, true) => 60,
+            _ => 40,
+        };
+        candidates.push(Candidate {
+            provider: provider.to_string(),
+            user,
+            priority,
+            age_secs,
+            order,
+        });
     }
-    targets
+    // Active deferred providers first, then the oldest snapshots, capped.
+    candidates.sort_by(|a, b| {
+        b.priority
+            .cmp(&a.priority)
+            .then_with(|| b.age_secs.cmp(&a.age_secs))
+            .then_with(|| a.order.cmp(&b.order))
+    });
+    candidates.truncate(MAGPIE_MAX_REFRESH_TARGETS);
+    candidates
+        .into_iter()
+        .map(|candidate| (candidate.provider, candidate.user))
+        .collect()
 }
 
 fn parse_magpie_entries(body: &str) -> Option<Vec<MagpieQuotaEntry>> {
@@ -644,10 +670,101 @@ fn map_window(window: &MagpieQuotaWindow) -> Option<UsageLimit> {
     })
 }
 
+fn entry_recency_unix_secs(entry: &MagpieQuotaEntry) -> u64 {
+    [
+        entry.as_of.as_deref(),
+        entry.read_at.as_deref(),
+        entry.last_served_at.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .filter_map(|s| parse_rfc3339_unix_secs(Some(s)))
+    .max()
+    .unwrap_or(0)
+}
+
+fn entry_has_read_error(entry: &MagpieQuotaEntry) -> bool {
+    entry
+        .read_error
+        .as_deref()
+        .is_some_and(|err| !err.trim().is_empty())
+}
+
+/// Drop exact (provider, user) duplicates and stale sibling accounts.
+///
+/// Magpie can return several entries for one upstream provider: the live
+/// account (often `last: true`) plus an older sign-in whose read failed
+/// (for example a stale `oiio.esseen@gmail.com` Antigravity entry next to
+/// the live `qq2326678784@gmail.com` one). Keeping both pollutes quota
+/// cards and can override the active display downstream, so when a
+/// provider has a healthy `last` entry, same-provider entries carrying a
+/// read error are dropped. Healthy distinct accounts are kept, and exact
+/// duplicates keep the best-ranked copy (active, error-free, freshest).
+fn dedupe_magpie_entries(entries: Vec<MagpieQuotaEntry>) -> Vec<MagpieQuotaEntry> {
+    fn rank(entry: &MagpieQuotaEntry) -> (bool, bool, u64, usize) {
+        (
+            entry.last,
+            !entry_has_read_error(entry),
+            entry_recency_unix_secs(entry),
+            entry.windows.len(),
+        )
+    }
+    let mut best_by_key: std::collections::HashMap<(String, String), usize> =
+        std::collections::HashMap::new();
+    let mut drop_idx: HashSet<usize> = HashSet::new();
+    for (idx, entry) in entries.iter().enumerate() {
+        let slug = entry.provider.trim().to_ascii_lowercase();
+        if slug.is_empty() {
+            continue;
+        }
+        let user = entry
+            .user
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let key = (slug, user);
+        match best_by_key.get(&key) {
+            None => {
+                best_by_key.insert(key, idx);
+            }
+            Some(& incumbent) => {
+                if rank(entry) > rank(&entries[incumbent]) {
+                    drop_idx.insert(incumbent);
+                    best_by_key.insert(key, idx);
+                } else {
+                    drop_idx.insert(idx);
+                }
+            }
+        }
+    }
+    let survivors: Vec<MagpieQuotaEntry> = entries
+        .into_iter()
+        .enumerate()
+        .filter(|(idx, _)| !drop_idx.contains(idx))
+        .map(|(_, entry)| entry)
+        .collect();
+    let healthy_last_slugs: HashSet<String> = survivors
+        .iter()
+        .filter(|entry| entry.last && !entry_has_read_error(entry))
+        .map(|entry| entry.provider.trim().to_ascii_lowercase())
+        .collect();
+    survivors
+        .into_iter()
+        .filter(|entry| {
+            let slug = entry.provider.trim().to_ascii_lowercase();
+            !(healthy_last_slugs.contains(&slug)
+                && !entry.last
+                && entry_has_read_error(entry))
+        })
+        .collect()
+}
+
 pub(super) fn parse_magpie_quotas_response(profile_name: &str, body: &str) -> Vec<ProviderUsage> {
     let Some(entries) = parse_magpie_entries(body) else {
         return Vec::new();
     };
+    let entries = dedupe_magpie_entries(entries);
 
     let mut reports = Vec::with_capacity(entries.len());
     for (idx, entry) in entries.into_iter().enumerate() {
@@ -887,7 +1004,15 @@ mod tests {
         }"#;
 
         let reports = parse_magpie_quotas_response("magpie", payload);
-        assert_eq!(reports.len(), 6);
+        // The stale esseen Antigravity entry (read error, not `last`) is
+        // dropped because the healthy live entry for the same provider
+        // exists; it must not pollute or override the active display.
+        assert_eq!(reports.len(), 5);
+        assert!(
+            !reports
+                .iter()
+                .any(|report| report.provider_name.contains("o***n@gmail.com"))
+        );
 
         // ChatGPT masks email and maps percentage window directly.
         assert_eq!(reports[0].provider_name, "ChatGPT (q***4@gmail.com) [Magpie]");
@@ -901,25 +1026,19 @@ mod tests {
         assert!((reports[1].limits[0].usage_percent - 70.07).abs() < 0.05);
         assert_eq!(reports[1].limits[1].name, "Credits (0 / 1500)");
 
-        // Antigravity #1 has cached limits + readError -> keeps limits and surfaces concise Notice instead of hiding behind error.
-        assert_eq!(reports[2].provider_name, "Antigravity (o***n@gmail.com) [Magpie]");
-        assert!(reports[2].error.is_none());
-        assert_eq!(reports[2].limits.len(), 1);
-        assert!(reports[2].extra_info.iter().any(|(k, v)| k == "Notice" && v == "agy's sign-in is due to be renewed."));
-
-        // Antigravity #2 has last=true -> trailing star for active login selection.
-        assert_eq!(reports[3].provider_name, "Antigravity (q***4@gmail.com) [Magpie] ✦");
-        assert!(reports[3].extra_info.iter().any(|(k, v)| k == "Plan" && v == "Google AI Ultra"));
-        assert!(reports[3].extra_info.iter().any(|(k, v)| k == "Magpie provider" && v == "agy-cli"));
-        assert_eq!(reports[3].limits.len(), 2);
+        // Antigravity live entry has last=true -> trailing star for active login selection.
+        assert_eq!(reports[2].provider_name, "Antigravity (q***4@gmail.com) [Magpie] ✦");
+        assert!(reports[2].extra_info.iter().any(|(k, v)| k == "Plan" && v == "Google AI Ultra"));
+        assert!(reports[2].extra_info.iter().any(|(k, v)| k == "Magpie provider" && v == "agy-cli"));
+        assert_eq!(reports[2].limits.len(), 2);
 
         // Balance entry maps Balance extra_info cleanly.
-        assert_eq!(reports[4].provider_name, "OMNI [Magpie]");
-        assert!(reports[4].limits.is_empty());
-        assert!(reports[4].extra_info.iter().any(|(k, v)| k == "Balance" && v == "$5887.76"));
+        assert_eq!(reports[3].provider_name, "OMNI [Magpie]");
+        assert!(reports[3].limits.is_empty());
+        assert!(reports[3].extra_info.iter().any(|(k, v)| k == "Balance" && v == "$5887.76"));
 
         // Entry with readError and no limits/balance populates report.error.
-        assert_eq!(reports[5].error.as_deref(), Some("token expired."));
+        assert_eq!(reports[4].error.as_deref(), Some("token expired."));
     }
 
     #[test]
@@ -996,11 +1115,16 @@ mod tests {
         let entries = parse_magpie_entries(payload).expect("entries parse");
         let now = parse_rfc3339_unix_secs(Some("2026-12-21T16:30:00Z")).unwrap();
 
-        // Background poll refreshes only the stale, non-error, active deferred account.
+        // Background poll refreshes stale deferred snapshots Magpie marked
+        // safe to read when asked, active (`last`) entries first; the fresh
+        // entry and the expired sign-in account are skipped.
         let bg = magpie_refresh_targets(&entries, now, false);
         assert_eq!(
             bg,
-            vec![("agy-cli".to_string(), Some("active@gmail.com".to_string()))]
+            vec![
+                ("agy-cli".to_string(), Some("active@gmail.com".to_string())),
+                ("agy-cli".to_string(), Some("idle@gmail.com".to_string())),
+            ]
         );
 
         // Explicit manual refresh includes all non-error deferred/cached accounts,
@@ -1042,5 +1166,32 @@ mod tests {
                 .iter()
                 .any(|(k, _)| k == "Cached snapshot")
         );
+    }
+
+    #[test]
+    fn exact_duplicates_keep_freshest_and_deferred_without_last_is_refreshed() {
+        // Same provider+user twice: the older copy must not survive.
+        // OpenCode Go has no `last` flag and no user, yet its stale deferred
+        // snapshot must still be a background refresh target.
+        let payload = r#"{
+          "data": [
+            {"provider":"opencode-go","name":"OpenCode Go","windows":[{"name":"5 hours","used":90}],"asOf":"2026-12-21T10:00:00Z","readDeferred":true,"readWhenAsked":true,"pin":"opencode-go/old"},
+            {"provider":"opencode-go","name":"OpenCode Go","windows":[{"name":"5 hours","used":13},{"name":"7 days","used":39}],"asOf":"2026-12-21T16:00:00Z","readDeferred":true,"readWhenAsked":true,"pin":"opencode-go/new"},
+            {"provider":"agy-cli","name":"Antigravity","user":"live@gmail.com","windows":[{"name":"Gemini · 7 days","used":10}],"asOf":"2026-12-21T09:00:00Z","readDeferred":true,"readWhenAsked":true,"last":true}
+          ]
+        }"#;
+        let reports = parse_magpie_quotas_response("magpie", payload);
+        assert_eq!(reports.len(), 2);
+        let go = reports.iter().find(|r| r.provider_name.contains("OpenCode Go")).unwrap();
+        assert_eq!(go.limits.len(), 2);
+        assert!((go.limits[0].usage_percent - 13.0).abs() < 0.01);
+
+        let entries = parse_magpie_entries(payload).expect("entries parse");
+        let now = parse_rfc3339_unix_secs(Some("2026-12-21T16:30:00Z")).unwrap();
+        let bg = magpie_refresh_targets(&entries, now, false);
+        // Active agy-cli deferred entry wins the first slot; opencode-go
+        // (no `last`) is still refreshed in the background.
+        assert_eq!(bg[0], ("agy-cli".to_string(), Some("live@gmail.com".to_string())));
+        assert!(bg.contains(&("opencode-go".to_string(), None)));
     }
 }

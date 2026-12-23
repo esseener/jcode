@@ -250,6 +250,10 @@ async fn spawn_lane_worker(
 ) -> Result<String, String> {
     let (tx, mut rx) = mpsc::unbounded_channel::<ServerEvent>();
     let mcp_pool = super::get_shared_mcp_pool(&context.mcp_pool).await;
+    let default_role = crate::config::config()
+        .agents
+        .orchestration_role("builder")
+        .map(|_| "builder".to_string());
     handle_comm_spawn(
         0,
         session_id.to_string(),
@@ -275,7 +279,7 @@ async fn spawn_lane_worker(
         None,
         None,
         None,
-        None,
+        default_role,
         &tx,
         &context.sessions,
         &context.global_session_id,

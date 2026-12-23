@@ -49,6 +49,7 @@ pub(super) async fn create_headless_session(
     mcp_pool: Option<Arc<crate::mcp::SharedMcpPool>>,
     report_back_to_session_id: Option<String>,
     memory_scope: HeadlessMemoryScope,
+    role_name: Option<String>,
     role_access: Option<crate::config::OrchestrationRoleAccess>,
 ) -> Result<String> {
     let _runtime_activity = crate::runtime_activity::global().try_enter()?;
@@ -101,8 +102,18 @@ pub(super) async fn create_headless_session(
         working_dir_string.as_deref(),
         report_back_to_session_id.clone(),
     );
+    if role_name.is_some() {
+        new_agent.set_orchestration_role(role_name);
+    }
     if let Some(allowed) = role_allowed.as_ref() {
         new_agent.narrow_allowed_tools(allowed);
+        let mut persisted: Vec<String> = allowed.iter().cloned().collect();
+        persisted.sort();
+        if let Err(err) = new_agent.set_creation_tool_allowlist(persisted) {
+            crate::logging::warn(&format!(
+                "Failed to persist workflow role tool allowlist for headless session: {err}"
+            ));
+        }
     }
     new_agent.set_memory_enabled(memory_enabled);
     // Inline swarm mode renders a live gallery of worker viewports in the

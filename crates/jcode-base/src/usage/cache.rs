@@ -765,6 +765,9 @@ pub(super) fn openai_usage_cache_key(access_token: &str, account_label: Option<&
 }
 
 pub(super) fn cached_anthropic_usage(cache_key: &str) -> Option<UsageData> {
+    if super::usage_force_refresh_enabled() {
+        return None;
+    }
     let cache = anthropic_usage_cache();
     let map = cache.lock().ok()?;
     let cached = map.get(cache_key)?.clone();
@@ -809,6 +812,9 @@ pub(super) fn store_anthropic_usage(cache_key: String, data: UsageData) {
 }
 
 pub(super) fn cached_openai_usage(cache_key: &str) -> Option<OpenAIUsageData> {
+    if super::usage_force_refresh_enabled() {
+        return None;
+    }
     let cache = openai_usage_cache();
     let map = cache.lock().ok()?;
     let cached = map.get(cache_key)?.clone();

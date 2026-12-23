@@ -242,6 +242,13 @@ fn entry_usage(entry: &Entry) -> UsageData {
 }
 
 pub(super) fn reset_status(key: &str) -> Option<serde_json::Value> {
+    reset_status_with_force(key, super::usage_force_refresh_enabled())
+}
+
+fn reset_status_with_force(key: &str, force_refresh: bool) -> Option<serde_json::Value> {
+    if force_refresh {
+        return None;
+    }
     let entry = load().remove(key)?;
     if entry.error.is_some() || deadline(&entry)? <= now_ms() {
         return None;
@@ -251,6 +258,13 @@ pub(super) fn reset_status(key: &str) -> Option<serde_json::Value> {
 }
 
 pub(super) fn fresh(key: &str) -> Option<UsageData> {
+    fresh_with_force(key, super::usage_force_refresh_enabled())
+}
+
+fn fresh_with_force(key: &str, force_refresh: bool) -> Option<UsageData> {
+    if force_refresh {
+        return None;
+    }
     let entry = load().remove(key)?;
     (deadline(&entry)? > now_ms()).then(|| entry_usage(&entry))
 }
@@ -576,6 +590,20 @@ mod tests {
                 String::from_utf8_lossy(&output.stderr)
             );
         }
+    }
+
+    #[test]
+    fn force_refresh_bypasses_disk_cache_freshness() {
+        with_home(|| {
+            store_success("label:force-refresh", &sample());
+            assert!(fresh_with_force("label:force-refresh", false).is_some());
+            assert!(fresh_with_force("label:force-refresh", true).is_none());
+            assert!(reset_status_with_force("label:force-refresh", true).is_none());
+            // Bypassing the read must not delete the entry: a later normal
+            // store overwrites it and the fresh probe result is readable.
+            store_success("label:force-refresh", &sample());
+            assert!(fresh_with_force("label:force-refresh", false).is_some());
+        });
     }
 
     #[test]

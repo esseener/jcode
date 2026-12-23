@@ -189,6 +189,10 @@ pub struct Session {
     /// Optional user-provided label for saved sessions
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub save_label: Option<String>,
+    /// Configured workflow role (e.g. `builder`, `scout`, `reviewer`) when this
+    /// session was spawned as a role-bound orchestration worker.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orchestration_role: Option<String>,
     /// Environment snapshots for post-mortem debugging
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub env_snapshots: Vec<EnvSnapshot>,
@@ -943,6 +947,7 @@ impl Session {
             is_debug,
             saved: false,
             save_label: None,
+            orchestration_role: None,
             env_snapshots: Vec::new(),
             memory_injections: Vec::new(),
             replay_events: Vec::new(),

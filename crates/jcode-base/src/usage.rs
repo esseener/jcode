@@ -127,6 +127,24 @@ struct ProviderUsageCache {
 static PROVIDER_USAGE_CACHE: std::sync::Mutex<Option<ProviderUsageCache>> =
     std::sync::Mutex::new(None);
 
+/// `JCODE_USAGE_FORCE_REFRESH` truthy values shared by every usage cache
+/// layer (provider reports, Anthropic/OpenAI in-memory cells, disk cache,
+/// and Magpie deferred reads). Desktop's Refresh button spawns
+/// `jcode usage --json` with this set so a click always fetches live data
+/// and writes the fresh result back through the normal store paths.
+pub(super) fn force_refresh_env_value_is_truthy(value: Option<&str>) -> bool {
+    value.is_some_and(|value| {
+        matches!(
+            value.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
+}
+
+pub(super) fn usage_force_refresh_enabled() -> bool {
+    force_refresh_env_value_is_truthy(jcode_env::var("JCODE_USAGE_FORCE_REFRESH").ok().as_deref())
+}
+
 fn provider_cache_home() -> Option<std::path::PathBuf> {
     match crate::storage::jcode_dir() {
         Ok(home) => Some(home),
@@ -138,6 +156,13 @@ fn provider_cache_home() -> Option<std::path::PathBuf> {
 }
 
 fn cached_provider_reports(home: Option<&std::path::Path>) -> (Vec<ProviderUsage>, bool) {
+    cached_provider_reports_with_force(home, usage_force_refresh_enabled())
+}
+
+fn cached_provider_reports_with_force(
+    home: Option<&std::path::Path>,
+    force_refresh: bool,
+) -> (Vec<ProviderUsage>, bool) {
     let Ok(cache) = PROVIDER_USAGE_CACHE.lock() else {
         return Default::default();
     };
@@ -148,7 +173,11 @@ fn cached_provider_reports(home: Option<&std::path::Path>) -> (Vec<ProviderUsage
         return Default::default();
     };
     let now = Instant::now();
-    let fresh = !cache.reports.is_empty()
+    // Force refresh bypasses the freshness verdict (reports are still
+    // returned as the progressive stale placeholder) so callers always run
+    // the live probes and then overwrite this cache with their results.
+    let fresh = !force_refresh
+        && !cache.reports.is_empty()
         && cache
             .reports
             .iter()
@@ -805,6 +834,45 @@ fn active_openai_usage_report(results: &[ProviderUsage]) -> Option<&ProviderUsag
                 report.oauth_source_key.is_none() && report.provider_name == expected_name
             })
         })
+}
+
+#[cfg(test)]
+mod force_refresh_tests {
+    use super::*;
+
+    #[test]
+    fn force_refresh_env_truthy_values() {
+        for value in ["1", "true", "TRUE", "yes", "On", " 1 "] {
+            assert!(force_refresh_env_value_is_truthy(Some(value)), "{value:?}");
+        }
+        for value in [None, Some(""), Some("0"), Some("false"), Some("off"), Some("no")] {
+            assert!(!force_refresh_env_value_is_truthy(value), "{value:?}");
+        }
+    }
+
+    #[test]
+    fn force_refresh_bypasses_fresh_provider_cache_verdict() {
+        let home = std::path::PathBuf::from("force-refresh-test-home");
+        let mut guard = PROVIDER_USAGE_CACHE.lock().unwrap();
+        let previous = guard.take();
+        *guard = Some(ProviderUsageCache {
+            home: home.clone(),
+            fetched_at: Instant::now(),
+            reports: vec![ProviderUsage {
+                provider_name: "Fixture".into(),
+                ..Default::default()
+            }],
+        });
+        drop(guard);
+        let (reports, fresh) = cached_provider_reports_with_force(Some(&home), false);
+        assert_eq!(reports.len(), 1);
+        assert!(fresh);
+        let (reports, fresh) = cached_provider_reports_with_force(Some(&home), true);
+        assert_eq!(reports.len(), 1);
+        assert!(!fresh, "force refresh must not report the cache as fresh");
+        let mut guard = PROVIDER_USAGE_CACHE.lock().unwrap();
+        *guard = previous;
+    }
 }
 
 #[cfg(test)]

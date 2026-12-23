@@ -223,7 +223,16 @@ fn process_is_running(pid: u32) -> bool {
     jcode_sys::pid_exists(pid as i32)
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn process_is_running(pid: u32) -> bool {
+    // Real liveness check via Win32 (OpenProcess + GetExitCodeProcess in
+    // jcode-sys). Without this, exited/crashed Windows processes stayed in
+    // `active_pids`/`streaming_pids` forever and produced phantom
+    // running/streaming indicators in presence consumers.
+    pid != 0 && jcode_sys::windows::is_process_running(pid)
+}
+
+#[cfg(not(any(unix, windows)))]
 fn process_is_running(pid: u32) -> bool {
     // Best-effort fallback for platforms where this low-level storage crate does
     // not have a process API. The active PID file is still useful, and stale
@@ -543,6 +552,84 @@ mod tests {
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755))
             .expect("restore write access");
         assert_eq!(prune_active_pids_owned_by(me), (1, 0));
+
+        jcode_core::env::remove_var("JCODE_HOME");
+    }
+
+    /// Spawn a short-lived child, reap it, and return its (now dead) PID.
+    fn exited_child_pid() -> Option<u32> {
+        #[cfg(windows)]
+        let mut command = {
+            let mut c = std::process::Command::new("cmd");
+            c.args(["/c", "exit", "0"]);
+            c
+        };
+        #[cfg(unix)]
+        let mut command = std::process::Command::new("true");
+        #[cfg(not(any(windows, unix)))]
+        return None;
+        #[cfg(any(windows, unix))]
+        {
+            command.stdin(std::process::Stdio::null());
+            command.stdout(std::process::Stdio::null());
+            command.stderr(std::process::Stdio::null());
+            let mut child = command.spawn().ok()?;
+            let pid = child.id();
+            child.wait().ok()?;
+            Some(pid)
+        }
+    }
+
+    /// Liveness basics on every platform with a real process API: this
+    /// process is alive, PID 0 is never alive, and a genuinely exited child
+    /// is reported dead. This is the regression test for Windows, where the
+    /// fallback used to report every nonzero PID as running forever.
+    #[cfg(any(windows, unix))]
+    #[test]
+    fn process_is_running_distinguishes_live_zero_and_exited() {
+        assert!(process_is_running(std::process::id()), "current process");
+        assert!(!process_is_running(0), "PID 0 is never a live process");
+        let dead = exited_child_pid().expect("spawn exited child");
+        assert_ne!(dead, 0);
+        assert!(!process_is_running(dead), "exited child pid {dead}");
+    }
+
+    /// A session whose owning PID has exited must disappear from the live
+    /// presence/streaming views (file markers may remain for crash recovery,
+    /// but they must never count as running on Windows or Unix).
+    #[cfg(any(windows, unix))]
+    #[test]
+    fn exited_owner_pruned_from_live_presence_and_streaming() {
+        let _guard = lock_env();
+        let temp = tempfile::tempdir().expect("tempdir");
+        jcode_core::env::set_var("JCODE_HOME", temp.path());
+
+        let dead = exited_child_pid().expect("spawn exited child");
+        assert!(!process_is_running(dead));
+        register_active_pid("session_dead_owner", dead);
+        if let Some(dir) = streaming_pids_dir() {
+            let _ = std::fs::create_dir_all(&dir);
+            let _ = std::fs::write(dir.join("session_dead_owner"), dead.to_string());
+        }
+        register_active_pid("session_live_owner", std::process::id());
+        mark_streaming("session_live_owner");
+
+        assert_eq!(
+            streaming_session_ids(),
+            vec!["session_live_owner".to_string()],
+            "dead owner's streaming marker must not count as streaming"
+        );
+        let presence = session_presence();
+        assert_eq!(presence.len(), 1, "only the live session is present");
+        assert_eq!(presence[0].session_id, "session_live_owner");
+        assert!(presence[0].streaming);
+        assert_eq!(
+            session_counts(),
+            SessionCounts {
+                total: 1,
+                streaming: 1
+            }
+        );
 
         jcode_core::env::remove_var("JCODE_HOME");
     }
