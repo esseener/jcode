@@ -15,9 +15,10 @@ pub mod followup;
 pub mod store;
 
 pub use followup::{
-    ConfidenceSummary, Decision, FollowUp, FollowUpKind, FollowUpPolicy, MAX_GATE_ATTEMPTS,
-    TodoEffects, TodoSnapshot, goal_cannot_complete, is_incomplete_todo,
-    todo_cannot_complete_reason, todo_goal_cannot_complete, todo_requires_user_auth,
+    ConfidenceSummary, Decision, FollowUp, FollowUpKind, FollowUpNoticeKind,
+    FollowUpNoticeSeverity, FollowUpPolicy, MAX_GATE_ATTEMPTS, TodoEffects, TodoSnapshot,
+    goal_cannot_complete, is_incomplete_todo, todo_cannot_complete_reason,
+    todo_goal_cannot_complete, todo_is_externally_assigned, todo_requires_user_auth,
     todo_waits_on_running_task,
 };
 

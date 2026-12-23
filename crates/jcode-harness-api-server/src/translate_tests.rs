@@ -3870,3 +3870,51 @@ fn account_label_follows_the_daemons_routed_account() {
 
 #[path = "translate_tests_additional_tests.rs"]
 mod additional_session_mutations_correlate_interleaved_terminals_after_receipt;
+
+#[test]
+fn user_home_falls_back_home_then_userprofile_then_homedrive_homepath() {
+    use std::ffi::OsStr;
+    let resolve = BridgeState::resolve_user_home;
+    // HOME wins when present.
+    assert_eq!(
+        resolve(
+            Some(OsStr::new("/home/x")),
+            Some(OsStr::new("/Users/x")),
+            Some(OsStr::new("C:")),
+            Some(OsStr::new("\\Users\\x")),
+        ),
+        Some(std::path::PathBuf::from("/home/x"))
+    );
+    // Windows: HOME unset -> USERPROFILE (the "no jcode home" regression).
+    assert_eq!(
+        resolve(
+            None,
+            Some(OsStr::new("/Users/x")),
+            Some(OsStr::new("C:")),
+            Some(OsStr::new("\\Users\\x")),
+        ),
+        Some(std::path::PathBuf::from("/Users/x"))
+    );
+    // Empty HOME also counts as unset.
+    assert_eq!(
+        resolve(Some(OsStr::new("")), Some(OsStr::new("/Users/x")), None, None),
+        Some(std::path::PathBuf::from("/Users/x"))
+    );
+    // Nothing usable -> None (callers surface "no jcode home").
+    assert_eq!(resolve(None, None, None, None), None);
+    assert_eq!(
+        resolve(None, None, Some(OsStr::new("C:")), None),
+        None,
+        "HOMEDRIVE alone is not a home"
+    );
+    #[cfg(windows)]
+    assert_eq!(
+        resolve(
+            None,
+            None,
+            Some(OsStr::new("C:")),
+            Some(OsStr::new("\\Users\\x")),
+        ),
+        Some(std::path::PathBuf::from("C:\\Users\\x"))
+    );
+}

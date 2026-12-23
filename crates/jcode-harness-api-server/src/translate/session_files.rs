@@ -7,7 +7,7 @@ impl BridgeState {
         }
         #[cfg(target_os = "macos")]
         return Some(
-            std::path::Path::new(&jcode_env::var_os("HOME")?)
+            Self::user_home()?
                 .join("Library/Application Support/jcode"),
         );
         #[cfg(target_os = "windows")]
@@ -17,8 +17,7 @@ impl BridgeState {
             jcode_env::var_os("XDG_CONFIG_HOME")
                 .map(std::path::PathBuf::from)
                 .unwrap_or_else(|| {
-                    std::path::Path::new(&jcode_env::var_os("HOME").unwrap_or_default())
-                        .join(".config")
+                    Self::user_home().unwrap_or_default().join(".config")
                 })
                 .join("jcode"),
         )

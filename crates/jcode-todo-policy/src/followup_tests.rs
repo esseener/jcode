@@ -801,7 +801,7 @@ fn delivered_final_latches_completion_without_requesting_another_response() {
     assert!(policy.final_response_requested);
     assert_eq!(
         policy.final_response_fingerprint,
-        Some((state.todos.clone(), state.plan.clone(), state.goals.clone()))
+        Some(scheduling_fingerprint(&state))
     );
     // A later turn without a response or with stale observations stays quiet.
     assert_eq!(policy.decide_after_turn(&state, false), Decision::default());
@@ -963,5 +963,198 @@ fn exhausted_legacy_budget_does_not_suppress_pokes_after_reload() {
     assert_eq!(
         kind(&policy.decide(&snapshot(vec![todo("a", "pending")]))),
         Some(FollowUpKind::IncompleteTodos)
+    );
+}
+
+#[test]
+fn scheduling_fingerprint_ignores_metadata_but_tracks_scheduling_state() {
+    let mut base_todo = todo("ship", "completed");
+    base_todo.details = Some("first brief".into());
+    base_todo.confidence_history = vec![ConfidenceState::Plausible];
+    base_todo.waiting_reason = Some("stale prose".into());
+    let base = snapshot(vec![base_todo.clone()]);
+    let fingerprint = scheduling_fingerprint(&base);
+
+    // Metadata-only edits: details/history/prose and plan intent text.
+    let mut metadata = base.clone();
+    metadata.todos[0].details = Some("rewritten brief".into());
+    metadata.todos[0].confidence_history = vec![ConfidenceState::Verified];
+    metadata.todos[0].waiting_reason = Some("different prose".into());
+    metadata.todos[0].priority = "low".into();
+    metadata.plan.user_intention = Some("a changed explanation".into());
+    metadata.plan.understands_user_intent = Some(IntentUnderstanding::Clear);
+    assert_eq!(scheduling_fingerprint(&metadata), fingerprint);
+
+    // Scheduling-state edits change the fingerprint.
+    for mutate in [
+        (|s: &mut TodoSnapshot| s.todos[0].status = "pending".into()) as fn(&mut TodoSnapshot),
+        (|s: &mut TodoSnapshot| s.todos[0].waiting_on = vec!["task".into()]),
+        (|s: &mut TodoSnapshot| s.todos[0].stage = Some(2)),
+        (|s: &mut TodoSnapshot| s.todos[0].assigned_to = Some("session_other".into())),
+        (|s: &mut TodoSnapshot| {
+            s.todos[0].requires_user_auth =
+                Some(crate::TodoUserAuth { reason: "login".into() })
+        }),
+        (|s: &mut TodoSnapshot| s.todos[0].content = "renamed".into()),
+    ] {
+        let mut changed = base.clone();
+        mutate(&mut changed);
+        assert_ne!(scheduling_fingerprint(&changed), fingerprint);
+    }
+}
+
+#[test]
+fn metadata_only_edit_does_not_restart_a_latched_final_cycle() {
+    let mut policy = FollowUpPolicy::new(true);
+    let mut state = snapshot(vec![done("ship", ConfidenceState::Verified)]);
+    assert_eq!(kind(&policy.decide(&state)), Some(FollowUpKind::FinalResponse));
+    assert_eq!(policy.decide(&state), Decision::default());
+    state.todos[0].details = Some("more detail".into());
+    state.todos[0].confidence_history = vec![ConfidenceState::Speculative];
+    state.plan.title = Some("renamed session".into());
+    assert_eq!(policy.decide(&state), Decision::default());
+    // Real scheduling change (new open work) still restarts the cycle.
+    state.todos.push(todo("next", "pending"));
+    assert_eq!(
+        kind(&policy.decide(&state)),
+        Some(FollowUpKind::IncompleteTodos)
+    );
+}
+
+#[test]
+fn legacy_full_clone_fingerprint_deserializes_to_none() {
+    let mut legacy = serde_json::to_value(FollowUpPolicy::new(true)).unwrap();
+    legacy["final_response_fingerprint"] = serde_json::json!([
+        [{"id":"a","content":"A","status":"pending","priority":"high"}],
+        {},
+        []
+    ]);
+    let policy: FollowUpPolicy = serde_json::from_value(legacy).unwrap();
+    assert!(policy.final_response_fingerprint.is_none());
+}
+
+#[test]
+fn externally_assigned_todos_never_poke_the_coordinator() {
+    let mut worker_owned = todo("worker task", "pending");
+    worker_owned.assigned_to = Some("session_worker_1".into());
+    assert!(todo_is_externally_assigned(&worker_owned));
+    let decision = FollowUpPolicy::new(true).decide(&snapshot(vec![worker_owned.clone()]));
+    assert!(decision.follow_up.is_none(), "{decision:?}");
+    assert!(decision.notice.as_ref().unwrap().contains("assigned to worker"));
+    assert_eq!(
+        decision.notice_classification(),
+        Some((
+            FollowUpNoticeKind::WaitingForTask,
+            FollowUpNoticeSeverity::Silent
+        ))
+    );
+
+    // Mixed ownership: only the coordinator's own todo is poked about.
+    let own = todo("own task", "pending");
+    let mut own_self = own.clone();
+    own_self.assigned_to = Some("@self".into());
+    assert!(!todo_is_externally_assigned(&own_self));
+    let poke = FollowUpPolicy::new(true)
+        .decide(&snapshot(vec![worker_owned, own_self]))
+        .follow_up
+        .unwrap();
+    assert!(poke.message.contains("own task"), "{}", poke.message);
+    assert!(!poke.message.contains("worker task"), "{}", poke.message);
+}
+
+#[test]
+fn notice_classification_distinguishes_waiting_auth_and_blocked_goal() {
+    // Waiting on a running background task: normal steady state, silent.
+    let mut waiting = todo("build", "pending");
+    waiting.waiting_on = vec!["task-1".into()];
+    let mut state = snapshot(vec![waiting]);
+    state.running_background_tasks = vec!["task-1".into()];
+    let decision = FollowUpPolicy::new(true).decide(&state);
+    assert_eq!(
+        decision.notice_classification(),
+        Some((
+            FollowUpNoticeKind::WaitingForTask,
+            FollowUpNoticeSeverity::Silent
+        ))
+    );
+    assert!(decision.notice_severity.unwrap().is_silent());
+
+    // Waiting for user auth: warning.
+    let mut auth = todo("login", "pending");
+    auth.requires_user_auth = Some(crate::TodoUserAuth {
+        reason: "needs a credential".into(),
+    });
+    let decision = FollowUpPolicy::new(true).decide(&snapshot(vec![auth]));
+    assert_eq!(
+        decision.notice_classification(),
+        Some((
+            FollowUpNoticeKind::WaitingForAuth,
+            FollowUpNoticeSeverity::Warning
+        ))
+    );
+
+    // Goal declared impossible: warning.
+    let mut blocked = todo("impossible", "pending");
+    blocked.group = Some("doomed".into());
+    let mut state = snapshot(vec![blocked]);
+    state.goals = vec![crate::TodoGoal {
+        group: Some("doomed".into()),
+        cannot_complete: Some("upstream removed the API".into()),
+        ..Default::default()
+    }];
+    let decision = FollowUpPolicy::new(true).decide(&state);
+    assert_eq!(
+        decision.notice_classification(),
+        Some((
+            FollowUpNoticeKind::GoalBlocked,
+            FollowUpNoticeSeverity::Warning
+        ))
+    );
+}
+
+#[test]
+fn circuit_breaker_and_helpers_carry_typed_classification() {
+    assert_eq!(
+        FollowUpNoticeKind::WaitingForTask.severity(),
+        FollowUpNoticeSeverity::Silent
+    );
+    assert_eq!(
+        FollowUpNoticeKind::CircuitBreaker.severity(),
+        FollowUpNoticeSeverity::Warning
+    );
+    assert_eq!(
+        serde_json::to_string(&FollowUpNoticeKind::WaitingForTask).unwrap(),
+        "\"waiting_for_task\""
+    );
+    let manual = Decision::default()
+        .with_notice_classification(
+            FollowUpNoticeKind::WaitingForTask,
+            FollowUpNoticeSeverity::Silent,
+        );
+    assert_eq!(
+        manual.notice_classification(),
+        Some((
+            FollowUpNoticeKind::WaitingForTask,
+            FollowUpNoticeSeverity::Silent
+        ))
+    );
+
+    let state = snapshot(vec![done("ship", ConfidenceState::Speculative)]);
+    let mut policy = FollowUpPolicy::new(true);
+    policy.set_gate_digest_enabled(true);
+    for _ in 0..MAX_GATE_ATTEMPTS {
+        assert_eq!(
+            kind(&policy.decide_after_turn(&state, true)),
+            Some(FollowUpKind::CompletionValidation)
+        );
+    }
+    let stopped = policy.decide_after_turn(&state, true);
+    assert!(stopped.notice.is_some());
+    assert_eq!(
+        stopped.notice_classification(),
+        Some((
+            FollowUpNoticeKind::CircuitBreaker,
+            FollowUpNoticeSeverity::Warning
+        ))
     );
 }

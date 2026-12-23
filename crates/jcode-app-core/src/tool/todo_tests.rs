@@ -1175,3 +1175,57 @@ fn goal_updates_for_groups_without_todos_are_reported_not_silently_dropped() {
 
 #[path = "todo_hierarchy_order_tests.rs"]
 mod todo_hierarchy_order_tests;
+
+#[test]
+fn clear_terminal_waiting_drops_pause_state_only_for_terminal_items() {
+    let waiting = TodoItem {
+        id: "w".into(),
+        content: "W".into(),
+        status: "pending".into(),
+        waiting_on: vec!["task-1".into()],
+        waiting_reason: Some("waiting on build".into()),
+        ..Default::default()
+    };
+    let mut completed = waiting.clone();
+    completed.status = "completed".into();
+    let mut cancelled = waiting.clone();
+    cancelled.status = "cancelled".into();
+    let mut todos = vec![waiting, completed, cancelled];
+    clear_terminal_waiting(&mut todos);
+    assert_eq!(todos[0].waiting_on, ["task-1"]);
+    assert_eq!(todos[0].waiting_reason.as_deref(), Some("waiting on build"));
+    for terminal in &todos[1..] {
+        assert!(terminal.waiting_on.is_empty(), "{terminal:?}");
+        assert_eq!(terminal.waiting_reason, None);
+    }
+}
+
+#[tokio::test]
+async fn completing_a_todo_clears_stale_waiting_on_before_persisting() {
+    let _guard = crate::storage::lock_test_env();
+    let previous_home = jcode_env::var_os("JCODE_HOME");
+    let dir = tempfile::TempDir::new().unwrap();
+    crate::env::set_var("JCODE_HOME", dir.path());
+    let session = "terminal-waiting-cleanup";
+    let tool = TodoTool::new();
+    tool.execute(
+        json!({"todos":[{"id":"a","content":"A","status":"pending","priority":"high"}]}),
+        test_ctx(session),
+    )
+    .await
+    .unwrap();
+    tool.execute(
+        json!({"update":[{"id":"a","status":"completed","waiting_on":{"ids":["missing-task"],"reason":"build"}}],"future_work":[]}),
+        test_ctx(session),
+    )
+    .await
+    .unwrap();
+    let stored = load_todos(session).unwrap();
+    assert_eq!(stored[0].status, "completed");
+    assert!(stored[0].waiting_on.is_empty());
+    assert_eq!(stored[0].waiting_reason, None);
+    match previous_home {
+        Some(home) => crate::env::set_var("JCODE_HOME", home),
+        None => crate::env::remove_var("JCODE_HOME"),
+    }
+}

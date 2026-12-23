@@ -2883,10 +2883,7 @@ impl BridgeState {
         {
             return None;
         }
-        let home = match jcode_env::var_os("JCODE_HOME") {
-            Some(home) => std::path::PathBuf::from(home),
-            None => std::path::Path::new(&jcode_env::var_os("HOME")?).join(".jcode"),
-        };
+        let home = Self::jcode_home()?;
         Some(home.join("sessions").join(format!("{session_id}.json")))
     }
 
@@ -3007,12 +3004,54 @@ impl BridgeState {
         Self::jcode_home().ok_or_else(|| (ErrorCode::Internal, "no jcode home".to_string()))
     }
 
+    /// Resolve the OS user home from environment fallbacks, in order:
+    /// `HOME`, then `USERPROFILE` (the normal Windows location, where
+    /// `HOME` is typically unset), then `HOMEDRIVE` + `HOMEPATH` (the
+    /// remaining stock Windows pair). Empty values count as unset.
+    /// This crate deliberately avoids a `dirs` dependency for this.
+    pub(crate) fn resolve_user_home(
+        home: Option<&std::ffi::OsStr>,
+        userprofile: Option<&std::ffi::OsStr>,
+        homedrive: Option<&std::ffi::OsStr>,
+        homepath: Option<&std::ffi::OsStr>,
+    ) -> Option<std::path::PathBuf> {
+        let non_empty = |value: Option<&std::ffi::OsStr>| {
+            value.filter(|value| !value.is_empty()).map(std::path::PathBuf::from)
+        };
+        if let Some(home) = non_empty(home).or_else(|| non_empty(userprofile)) {
+            return Some(home);
+        }
+        match (non_empty(homedrive), non_empty(homepath)) {
+            (Some(drive), Some(path)) => {
+                // HOMEPATH is normally rooted ("\Users\name"), so plain
+                // concatenation with HOMEDRIVE ("C:") yields the absolute
+                // home path ("C:\Users\name").
+                let mut combined = drive.into_os_string();
+                combined.push(path.as_os_str());
+                Some(std::path::PathBuf::from(combined))
+            }
+            _ => None,
+        }
+    }
+
+    /// The current user's home directory from the process environment,
+    /// using the `HOME -> USERPROFILE -> HOMEDRIVE+HOMEPATH` fallback in
+    /// [`Self::resolve_user_home`]. Shared by the session-file and
+    /// timing-log paths so Windows works without `HOME` set.
+    pub(crate) fn user_home() -> Option<std::path::PathBuf> {
+        Self::resolve_user_home(
+            jcode_env::var_os("HOME").as_deref(),
+            jcode_env::var_os("USERPROFILE").as_deref(),
+            jcode_env::var_os("HOMEDRIVE").as_deref(),
+            jcode_env::var_os("HOMEPATH").as_deref(),
+        )
+    }
+
     fn jcode_home() -> Option<std::path::PathBuf> {
-        jcode_env::var_os("JCODE_HOME")
-            .map(std::path::PathBuf::from)
-            .or_else(|| {
-                jcode_env::var_os("HOME").map(|home| std::path::Path::new(&home).join(".jcode"))
-            })
+        if let Some(home) = jcode_env::var_os("JCODE_HOME").filter(|home| !home.is_empty()) {
+            return Some(std::path::PathBuf::from(home));
+        }
+        Self::user_home().map(|home| home.join(".jcode"))
     }
 
     fn recent_session_index_path() -> Option<std::path::PathBuf> {

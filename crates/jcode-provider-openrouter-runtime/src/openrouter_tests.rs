@@ -1417,6 +1417,94 @@ fn direct_deepseek_profile_exposes_max_reasoning_effort() {
 }
 
 #[test]
+fn deepseek_effort_normalization_unifies_all_paths() {
+    // Canonical DeepSeek vocabulary. "max" is verified live on
+    // magpie:opencode-go/deepseek-v4.1-flash; "xhigh" is not a DeepSeek
+    // tier and clamps to the highest supported tier, "max", everywhere.
+    for (raw, expected) in [
+        ("none", Some("none")),
+        ("low", Some("low")),
+        ("medium", Some("medium")),
+        ("high", Some("high")),
+        ("max", Some("max")),
+        ("xhigh", Some("max")),
+        ("minimal", None),
+        ("bogus", None),
+        ("", None),
+    ] {
+        assert_eq!(
+            OpenRouterProvider::normalize_reasoning_effort(raw).as_deref(),
+            expected,
+            "DeepSeek normalize {raw:?}"
+        );
+    }
+    // OpenAI vocabulary keeps xhigh/max distinct; unified OpenRouter
+    // aliases max to xhigh. These paths were already consistent.
+    assert_eq!(
+        OpenRouterProvider::normalize_openai_reasoning_effort("xhigh").as_deref(),
+        Some("xhigh")
+    );
+    assert_eq!(
+        OpenRouterProvider::normalize_openai_reasoning_effort("max").as_deref(),
+        Some("max")
+    );
+    assert_eq!(
+        OpenRouterProvider::normalize_unified_reasoning_effort("max").as_deref(),
+        Some("xhigh")
+    );
+    assert_eq!(
+        OpenRouterProvider::normalize_unified_reasoning_effort("xhigh").as_deref(),
+        Some("xhigh")
+    );
+}
+
+#[test]
+fn deepseek_set_and_apply_agree_on_xhigh_and_max() {
+    let provider = OpenRouterProvider {
+        profile_id: Some("deepseek".to_string()),
+        supports_provider_features: false,
+        ..make_custom_compatible_provider()
+    };
+    // Set path: xhigh is accepted and stored as the highest DeepSeek tier.
+    provider.set_reasoning_effort("xhigh").unwrap();
+    assert_eq!(provider.reasoning_effort().as_deref(), Some("max"));
+    provider.set_reasoning_effort("none").unwrap();
+    assert_eq!(provider.reasoning_effort().as_deref(), Some("none"));
+    assert!(provider.set_reasoning_effort("minimal").is_err());
+
+    // Request-building path applies the same normalization.
+    for (raw, expected) in [
+        ("xhigh", "max"),
+        ("max", "max"),
+        ("high", "high"),
+        ("low", "low"),
+        ("medium", "medium"),
+    ] {
+        let mut request = serde_json::json!({});
+        assert!(
+            provider.apply_resolved_reasoning_effort(&mut request, raw, false),
+            "{raw} should apply"
+        );
+        assert_eq!(request["reasoning_effort"], expected, "{raw}");
+    }
+    // "none" is omitted unless the endpoint explicitly opted in (existing
+    // contract), and uncanonicalizable values do not reach the wire.
+    let mut request = serde_json::json!({});
+    assert!(!provider.apply_resolved_reasoning_effort(&mut request, "none", false));
+    assert!(request.get("reasoning_effort").is_none());
+    assert!(!provider.apply_resolved_reasoning_effort(&mut request, "minimal", false));
+}
+
+#[test]
+fn deepseek_model_switch_recanonicalizes_xhigh_to_max() {
+    let provider = make_custom_compatible_provider();
+    provider.set_model("gpt-5.5").unwrap();
+    provider.set_reasoning_effort("xhigh").unwrap();
+    provider.set_model("deepseek-v4-flash").unwrap();
+    assert_eq!(provider.reasoning_effort().as_deref(), Some("max"));
+}
+
+#[test]
 fn direct_zai_profile_exposes_openai_reasoning_effort_ladder() {
     let provider = OpenRouterProvider {
         profile_id: Some("zai".to_string()),

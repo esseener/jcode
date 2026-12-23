@@ -102,9 +102,29 @@ fn source_build_repo_dir() -> Result<PathBuf> {
     Ok(source_build_root()?.join("jcode"))
 }
 
+/// Parse a `JCODE_NO_AUTO_UPDATE` value. Any non-empty value disables
+/// automatic updates (`1`, `true`, `yes`, ...) on Windows and Unix alike;
+/// unset/blank and the explicit negatives `0`/`false`/`no`/`off` (any
+/// case, surrounding whitespace ignored) leave them enabled. There is
+/// deliberately no `#[cfg(unix)]` anywhere in this gate: the previous
+/// presence-only check also treated `JCODE_NO_AUTO_UPDATE=` (empty) and
+/// `=0` as disabling, which this normalization fixes.
+pub fn no_auto_update_requested(value: Option<&str>) -> bool {
+    let Some(value) = value else { return false };
+    let value = value.trim().to_ascii_lowercase();
+    !value.is_empty() && !matches!(value.as_str(), "0" | "false" | "no" | "off")
+}
+
+/// Whether the environment opts out of every automatic/background update
+/// check. Checked on all platforms before any thread is spawned or any
+/// network call to `1jehuang/jcode` is made.
+pub fn auto_update_disabled_by_env() -> bool {
+    no_auto_update_requested(jcode_env::var("JCODE_NO_AUTO_UPDATE").ok().as_deref())
+}
+
 pub fn should_auto_update() -> bool {
     should_auto_update_with(
-        jcode_env::var("JCODE_NO_AUTO_UPDATE").is_ok(),
+        auto_update_disabled_by_env(),
         is_release_build(),
         || std::env::current_exe().ok(),
         crate::logging::info,
@@ -528,6 +548,16 @@ pub fn spawn_background_session_update_with_channel(
     session_id: String,
     explicit_channel: Option<crate::config::UpdateChannel>,
 ) {
+    // Automatic entry point: an env opt-out must suppress the check (and
+    // its network calls) entirely, on Windows and Unix alike. An explicit
+    // channel means the user named one in an update command, which is a
+    // manual request rather than a background auto-check, so it proceeds.
+    if explicit_channel.is_none() && auto_update_disabled_by_env() {
+        crate::logging::info(
+            "Background auto-update suppressed by JCODE_NO_AUTO_UPDATE",
+        );
+        return;
+    }
     std::thread::spawn(move || {
         use crate::bus::{Bus, BusEvent, ClientMaintenanceAction, SessionUpdateStatus};
 

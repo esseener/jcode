@@ -617,6 +617,10 @@ fn next_followup(
             notice: Some(format!("Auto-poke skipped: {reason}")),
             ..Default::default()
         }
+        .with_notice_classification(
+            todo::followup::FollowUpNoticeKind::Other,
+            todo::followup::FollowUpNoticeSeverity::Info,
+        )
     } else {
         state.policy.decide_after_turn(snapshot, true)
     };
@@ -812,7 +816,11 @@ pub(super) async fn run_reserved_followups(
                 return Ok(todo::Decision {
                     notice: state.last_notice.clone(),
                     ..Default::default()
-                });
+                }
+                .with_notice_classification(
+                    todo::followup::FollowUpNoticeKind::CircuitBreaker,
+                    todo::followup::FollowUpNoticeSeverity::Warning,
+                ));
             }
             state
                 .policy

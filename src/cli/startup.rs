@@ -423,7 +423,40 @@ fn remote_working_dir_is_absolute(path: &str) -> bool {
         && bytes[0].is_ascii_alphabetic()
 }
 
+/// Which background-update path `spawn_background_update_check` will take,
+/// decided up front so the `JCODE_NO_AUTO_UPDATE` gate runs before either
+/// branch (the release thread spawn or the source/selfdev
+/// `hot_exec::check_for_updates()` call) can happen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BackgroundUpdatePath {
+    Release,
+    Source,
+}
+
+fn background_update_path(
+    disabled_by_env: bool,
+    is_release_build: bool,
+) -> Option<BackgroundUpdatePath> {
+    if disabled_by_env {
+        return None;
+    }
+    Some(if is_release_build {
+        BackgroundUpdatePath::Release
+    } else {
+        BackgroundUpdatePath::Source
+    })
+}
+
 fn spawn_background_update_check(args: &Args) {
+    // Check the env opt-out first: with `JCODE_NO_AUTO_UPDATE` set this
+    // must return before the release branch spawns its thread and before
+    // the source/selfdev branch runs `hot_exec::check_for_updates()`.
+    let Some(path) = background_update_path(
+        update::auto_update_disabled_by_env(),
+        update::is_release_build(),
+    ) else {
+        return;
+    };
     let check_updates = should_spawn_background_update_check(args);
     let auto_update = should_auto_install_update(args);
 
@@ -431,7 +464,8 @@ fn spawn_background_update_check(args: &Args) {
         return;
     }
 
-    if update::is_release_build() {
+    match path {
+        BackgroundUpdatePath::Release => {
         std::thread::spawn(move || {
             use crate::bus::{Bus, BusEvent, ClientMaintenanceAction, SessionUpdateStatus};
             match update::check_and_maybe_update(auto_update) {
@@ -478,7 +512,8 @@ fn spawn_background_update_check(args: &Args) {
                 update::UpdateCheckResult::NoUpdate => {}
             }
         });
-    } else {
+        }
+        BackgroundUpdatePath::Source => {
         std::thread::spawn(move || {
             use crate::bus::{Bus, BusEvent, UpdateStatus};
 
@@ -535,6 +570,7 @@ fn spawn_background_update_check(args: &Args) {
                 start.elapsed().as_millis()
             ));
         });
+        }
     }
 }
 
@@ -945,6 +981,23 @@ mod tests {
         assert!(!should_spawn_background_update_check_with_config(
             &args, false
         ));
+    }
+
+    #[test]
+    fn no_auto_update_env_blocks_both_background_update_paths() {
+        // `JCODE_NO_AUTO_UPDATE` disables both the release thread spawn
+        // and the source/selfdev branch before either can run.
+        assert_eq!(background_update_path(true, true), None);
+        assert_eq!(background_update_path(true, false), None);
+        // Without the env opt-out each build kind keeps its own path.
+        assert_eq!(
+            background_update_path(false, true),
+            Some(BackgroundUpdatePath::Release)
+        );
+        assert_eq!(
+            background_update_path(false, false),
+            Some(BackgroundUpdatePath::Source)
+        );
     }
 
     #[test]

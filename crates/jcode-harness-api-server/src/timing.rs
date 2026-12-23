@@ -16,7 +16,7 @@ pub const SLOW_TRANSLATE: Duration = Duration::from_millis(20);
 fn path() -> Option<std::path::PathBuf> {
     let home = jcode_env::var_os("JCODE_HOME")
         .map(std::path::PathBuf::from)
-        .or_else(|| jcode_env::var_os("HOME").map(|h| std::path::Path::new(&h).join(".jcode")))?;
+        .or_else(|| crate::translate::BridgeState::user_home().map(|h| h.join(".jcode")))?;
     Some(home.join("logs").join("api-timing.log"))
 }
 

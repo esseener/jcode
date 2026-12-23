@@ -136,30 +136,128 @@ pub struct FollowUp {
     pub notice: String,
 }
 
+/// Typed classification for a [`Decision`] notice, so downstream clients
+/// (e.g. jcode-desktop) can decide presentation without parsing the
+/// human-readable `notice` string. The string stays for backwards
+/// compatibility; new consumers should switch on this instead.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FollowUpNoticeKind {
+    /// Every remaining todo belongs to someone/something else that is
+    /// legitimately running (a worker session or a background task).
+    /// Normal steady state: no user action needed.
+    WaitingForTask,
+    /// A todo needs a login/credential only the user can provide.
+    WaitingForAuth,
+    /// A goal was declared impossible to complete.
+    GoalBlocked,
+    /// The gate-attempt circuit breaker tripped and poking stopped.
+    CircuitBreaker,
+    /// Anything else (auto-poke off, unchanged delivery gap, ordinary
+    /// informational notices, and follow-ups that carry their own notice).
+    #[default]
+    Other,
+}
+
+impl FollowUpNoticeKind {
+    /// Default presentation severity for this kind.
+    pub fn severity(self) -> FollowUpNoticeSeverity {
+        match self {
+            // Waiting on a running worker/task is expected progress, not a
+            // problem to surface: downstream clients should stay silent.
+            FollowUpNoticeKind::WaitingForTask => FollowUpNoticeSeverity::Silent,
+            FollowUpNoticeKind::WaitingForAuth
+            | FollowUpNoticeKind::GoalBlocked
+            | FollowUpNoticeKind::CircuitBreaker => FollowUpNoticeSeverity::Warning,
+            FollowUpNoticeKind::Other => FollowUpNoticeSeverity::Info,
+        }
+    }
+}
+
+/// How loudly a classified notice should be surfaced downstream.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FollowUpNoticeSeverity {
+    /// Do not show a notice (normal waiting steady state).
+    Silent,
+    /// Ordinary information worth a quiet note.
+    #[default]
+    Info,
+    /// Needs the user's attention (auth, blocked goal, tripped breaker).
+    Warning,
+}
+
+impl FollowUpNoticeSeverity {
+    pub fn is_silent(self) -> bool {
+        self == FollowUpNoticeSeverity::Silent
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Decision {
     pub follow_up: Option<FollowUp>,
     /// A user-facing notice with no follow-up (for example, a circuit breaker).
     pub notice: Option<String>,
+    /// Typed classification of `notice`; `None` on the empty/default
+    /// decision. Kept alongside the string so new clients never parse prose.
+    pub notice_kind: Option<FollowUpNoticeKind>,
+    /// Presentation severity for `notice_kind` (see [`FollowUpNoticeKind::severity`]).
+    pub notice_severity: Option<FollowUpNoticeSeverity>,
     pub effects: TodoEffects,
 }
 
 impl Decision {
     fn send(kind: FollowUpKind, message: String, notice: impl Into<String>) -> Self {
+        let notice = notice.into();
+        let severity = if notice.is_empty() {
+            FollowUpNoticeSeverity::Silent
+        } else {
+            FollowUpNoticeSeverity::Info
+        };
         Self {
+            notice_kind: Some(FollowUpNoticeKind::Other),
+            notice_severity: Some(severity),
             follow_up: Some(FollowUp {
                 kind,
                 message,
-                notice: notice.into(),
+                notice,
             }),
             ..Self::default()
         }
     }
 
     fn skipped(reason: impl std::fmt::Display) -> Self {
+        Self::skipped_typed(reason, FollowUpNoticeKind::Other)
+    }
+
+    fn skipped_typed(reason: impl std::fmt::Display, kind: FollowUpNoticeKind) -> Self {
         Self {
             notice: Some(format!("Auto-poke skipped: {reason}")),
+            notice_kind: Some(kind),
+            notice_severity: Some(kind.severity()),
             ..Self::default()
+        }
+    }
+
+    /// Attach (or replace) the typed classification for this decision's
+    /// notice. Downstream/manual decisions can use this to expose the same
+    /// `WaitingForTask -> Silent` vs `Warning` distinction the policy emits.
+    pub fn with_notice_classification(
+        mut self,
+        kind: FollowUpNoticeKind,
+        severity: FollowUpNoticeSeverity,
+    ) -> Self {
+        self.notice_kind = Some(kind);
+        self.notice_severity = Some(severity);
+        self
+    }
+
+    /// The `(kind, severity)` classification for this decision's notice.
+    pub fn notice_classification(&self) -> Option<(FollowUpNoticeKind, FollowUpNoticeSeverity)> {
+        match (self.notice_kind, self.notice_severity) {
+            (Some(kind), Some(severity)) => Some((kind, severity)),
+            (Some(kind), None) => Some((kind, kind.severity())),
+            _ => None,
         }
     }
 
@@ -177,7 +275,12 @@ pub struct FollowUpPolicy {
     armed: bool,
     default_on: bool,
     final_response_requested: bool,
-    final_response_fingerprint: Option<(Vec<TodoItem>, TodoPlan, Vec<TodoGoal>)>,
+    /// Narrow scheduling fingerprint (see `scheduling_fingerprint`), not a
+    /// clone of the whole todo/plan/goal state. Legacy persisted policies
+    /// stored full clones here; those deserialize to `None` (one fresh
+    /// cycle after upgrade) instead of failing the whole policy load.
+    #[serde(default, deserialize_with = "deserialize_scheduling_fingerprint")]
+    final_response_fingerprint: Option<String>,
     gate_attempts: u8,
     spike_challenged: bool,
     last_ownership_fingerprint: Option<String>,
@@ -205,6 +308,87 @@ fn canonical_todo_work(todos: &[TodoItem]) -> CanonicalTodoWork {
         .collect();
     items.sort();
     items
+}
+
+/// True when this session's agent does not own the item: `assigned_to`
+/// names another session/worker (e.g. `session_...` or a swarm worker id),
+/// rather than `@self` or unassigned. The coordinator must never be
+/// auto-poked to run such items itself.
+pub fn todo_is_externally_assigned(todo: &TodoItem) -> bool {
+    todo.assigned_to
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|id| !id.is_empty() && id != "@self")
+}
+
+fn deserialize_scheduling_fingerprint<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    // New policies store a hex string. Legacy policies stored a full
+    // `(todos, plan, goals)` clone tuple: accept and discard it (the next
+    // clean cycle re-latches a narrow fingerprint) rather than failing.
+    match Option::<serde_json::Value>::deserialize(deserializer)? {
+        Some(serde_json::Value::String(fingerprint)) => Ok(Some(fingerprint)),
+        _ => Ok(None),
+    }
+}
+
+/// Fingerprint of only the state that changes scheduling decisions:
+/// per todo the id/name, status, lane group, stage and lane prerequisites,
+/// owner (`assigned_to`/`lane_owner`), and whether `waiting_on` /
+/// `requires_user_auth` / `blocked_by` are active (booleans, not their
+/// payloads); per goal the group plus the gate-relevant enum/presence
+/// fields; and promoted future-work names from the plan. Prose and
+/// assessment metadata (`details`, confidence/history, plan intent text,
+/// waiting reasons, goal feedback-loop prose/stopping evidence text, ...)
+/// are deliberately excluded, so a metadata-only edit cannot restart a
+/// finished cycle and re-fire a spurious `[auto]` poke. List order is
+/// kept because order itself is scheduling state inside a lane.
+fn scheduling_fingerprint(snapshot: &TodoSnapshot) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    "scheduling-v1".hash(&mut hasher);
+    for todo in &snapshot.todos {
+        let status = crate::canonical_todo_status(&todo.status)
+            .unwrap_or_else(|| todo.status.trim())
+            .to_ascii_lowercase();
+        let mut lane_after = todo.lane_after.clone().unwrap_or_default();
+        lane_after.sort();
+        (
+            todo.id.as_str(),
+            todo.content.as_str(),
+            status.as_str(),
+            crate::normalized_group(todo.group.as_deref()),
+            todo.stage,
+            lane_after.as_slice(),
+            todo.assigned_to.as_deref().map(str::trim).filter(|id| !id.is_empty()),
+            todo.lane_owner.as_deref().map(str::trim).filter(|id| !id.is_empty()),
+            !todo.waiting_on.is_empty(),
+            todo.requires_user_auth
+                .as_ref()
+                .is_some_and(|auth| !auth.reason.trim().is_empty()),
+            !todo.blocked_by.is_empty(),
+        )
+            .hash(&mut hasher);
+    }
+    for goal in &snapshot.goals {
+        (
+            crate::normalized_group(goal.group.as_deref()),
+            format!("{:?}", goal.delivery_state),
+            format!("{:?}", goal.iteration_maturity),
+            format!("{:?}", goal.verification_state),
+            goal_cannot_complete(goal).is_some(),
+            goal.stopping_evidence
+                .as_deref()
+                .is_some_and(|evidence| !evidence.trim().is_empty()),
+        )
+            .hash(&mut hasher);
+    }
+    for direction in &snapshot.plan.future_work {
+        (direction.name.as_str(), direction.promoted_in.is_some()).hash(&mut hasher);
+    }
+    format!("{:016x}", hasher.finish())
 }
 
 impl FollowUpPolicy {
@@ -282,7 +466,7 @@ impl FollowUpPolicy {
             return Decision::default();
         }
 
-        let fingerprint = Some((todos.clone(), snapshot.plan.clone(), goals.clone()));
+        let fingerprint = Some(scheduling_fingerprint(snapshot));
         if self.final_response_fingerprint.is_some() {
             if self.final_response_fingerprint == fingerprint {
                 // Neither elapsed time nor a stale observation starts a new
@@ -301,32 +485,49 @@ impl FollowUpPolicy {
         let incomplete: Vec<&TodoItem> = todos.iter().filter(|t| is_incomplete_todo(t)).collect();
         let mut actionable = Vec::new();
         let mut blockers = Vec::new();
+        let mut blocker_kinds: Vec<FollowUpNoticeKind> = Vec::new();
         for &todo in &incomplete {
-            let reason = if let Some(auth) = todo
+            let (reason, kind) = if let Some(auth) = todo
                 .requires_user_auth
                 .as_ref()
                 .filter(|_| todo_requires_user_auth(todo))
             {
-                format!("needs your authorization: {}", auth.reason.trim())
-            } else if let Some(worker) = todo
-                .assigned_to
-                .as_ref()
-                .filter(|id| snapshot.running_workers.contains(id))
-            {
-                format!("worker {worker} is running")
+                (
+                    format!("needs your authorization: {}", auth.reason.trim()),
+                    FollowUpNoticeKind::WaitingForAuth,
+                )
+            } else if todo_is_externally_assigned(todo) {
+                // Worker-owned work is never the coordinator's to run: a
+                // running worker is normal waiting, and even an idle
+                // externally-assigned item must not trigger an
+                // "Automated continuation" poke for this session.
+                let worker = todo.assigned_to.as_deref().unwrap_or_default().trim();
+                let reason = if snapshot.running_workers.iter().any(|id| id == worker) {
+                    format!("worker {worker} is running")
+                } else {
+                    format!("assigned to worker {worker}")
+                };
+                (reason, FollowUpNoticeKind::WaitingForTask)
             } else if let Some(reason) = todo_cannot_complete_reason(todo, goals) {
-                format!("goal cannot be completed: {reason}")
+                (
+                    format!("goal cannot be completed: {reason}"),
+                    FollowUpNoticeKind::GoalBlocked,
+                )
             } else if let Some(task) = todo
                 .waiting_on
                 .iter()
                 .find(|id| snapshot.running_background_tasks.contains(id))
             {
-                format!("waiting for running task {task}")
+                (
+                    format!("waiting for running task {task}"),
+                    FollowUpNoticeKind::WaitingForTask,
+                )
             } else {
                 actionable.push(todo);
                 continue;
             };
             blockers.push(format!("{}: {reason}", todo.content));
+            blocker_kinds.push(kind);
         }
         let delivery_message = if actionable.is_empty() {
             crate::undelivered_goal_message(todos, goals)
@@ -336,7 +537,19 @@ impl FollowUpPolicy {
         if !incomplete.is_empty() && actionable.is_empty() && delivery_message.is_none() {
             // Waiting is not resistance or completion. A completion wake will
             // re-enter the policy with fresh runtime facts.
-            return Decision::skipped(blockers.join(". "));
+            // Classify by the most urgent blocker present: user action
+            // (auth) outranks a dead goal, which outranks normal waiting.
+            let kind = [
+                FollowUpNoticeKind::WaitingForAuth,
+                FollowUpNoticeKind::GoalBlocked,
+                FollowUpNoticeKind::WaitingForTask,
+                FollowUpNoticeKind::CircuitBreaker,
+                FollowUpNoticeKind::Other,
+            ]
+            .into_iter()
+            .find(|kind| blocker_kinds.contains(kind))
+            .unwrap_or(FollowUpNoticeKind::Other);
+            return Decision::skipped_typed(blockers.join(". "), kind);
         }
 
         if self.gate_digest_enabled && !todos.is_empty() && snapshot.long_session_review_due {
@@ -467,6 +680,8 @@ impl FollowUpPolicy {
                     "⚠️ We nudged the agent several times but its validation still isn't holding up. We stopped poking; review the remaining todos yourself."
                         .to_string(),
                 ),
+                notice_kind: Some(FollowUpNoticeKind::CircuitBreaker),
+                notice_severity: Some(FollowUpNoticeSeverity::Warning),
                 ..Decision::default()
             }
             .with_effects(effects);

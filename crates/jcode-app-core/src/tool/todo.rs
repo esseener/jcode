@@ -135,6 +135,25 @@ async fn prepare_background_dependencies(
     Ok(())
 }
 
+/// Terminal todos carry no pause state. Whenever an item is completed or
+/// cancelled (or created/updated directly in a terminal status), stale
+/// `waiting_on`/`waiting_reason` (and any auth pause) must not survive:
+/// a finished item that still lists dependencies would otherwise look
+/// waiting forever to follow-up/UI consumers. Incomplete items keep their
+/// waiting metadata untouched, except that an empty `waiting_on` already
+/// drops its now-meaningless reason.
+fn clear_terminal_waiting(todos: &mut [TodoItem]) {
+    for todo in todos {
+        if !crate::todo::is_incomplete_todo(todo) {
+            todo.requires_user_auth = None;
+            todo.waiting_on.clear();
+            todo.waiting_reason = None;
+        } else if todo.waiting_on.is_empty() {
+            todo.waiting_reason = None;
+        }
+    }
+}
+
 impl TodoTool {
     pub fn new() -> Self {
         Self
@@ -1295,16 +1314,7 @@ impl TodoTool {
                 &todos,
             )
             .map_err(anyhow::Error::msg)?;
-            for todo in &mut todos {
-                // Finished work needs no authorization, and a reason only
-                // describes the dependencies it was written for.
-                if !crate::todo::is_incomplete_todo(todo) {
-                    todo.requires_user_auth = None;
-                }
-                if todo.waiting_on.is_empty() {
-                    todo.waiting_reason = None;
-                }
-            }
+            clear_terminal_waiting(&mut todos);
             prepare_background_dependencies(
                 crate::background::global(),
                 &ctx.session_id,

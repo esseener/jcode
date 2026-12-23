@@ -249,7 +249,12 @@ fn configured_swarm_root_effort_covers_all_wire_formats() {
             }
         }
     }
-    for (effort, expected) in [("minimal", "low"), ("xhigh", "high")] {
+    // `minimal` is rejected for DeepSeek (no effort field is set), while
+    // `xhigh` clamps to the highest supported DeepSeek tier, `max`.
+    let mut request = serde_json::json!({});
+    assert!(!deepseek.apply_resolved_reasoning_effort(&mut request, "minimal", false));
+    assert!(request.get("reasoning_effort").is_none());
+    for (effort, expected) in [("xhigh", "max"), ("max", "max")] {
         let mut request = serde_json::json!({});
         assert!(deepseek.apply_resolved_reasoning_effort(&mut request, effort, false));
         assert_eq!(request["reasoning_effort"], expected);

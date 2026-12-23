@@ -288,7 +288,12 @@ async fn missing_historical_dependencies_allow_unrelated_writes_but_not_new_refs
     .await
     .unwrap();
     let before = load_todos(session).unwrap();
-    assert_eq!(before[0].waiting_on, vec!["removed-bg-task"]);
+    // Wave 1 terminal cleanup: the already-completed item's stale
+    // historical dependency is dropped on write instead of being carried
+    // forever, and unrelated writes still succeed because cleanup runs
+    // before dependency validation.
+    assert!(before[0].waiting_on.is_empty());
+    assert_eq!(before[0].waiting_reason, None);
     assert!(
         tool.execute(
             json!({"update":[{"id":"other", "waiting_on":["removed-bg-task"]}]}),

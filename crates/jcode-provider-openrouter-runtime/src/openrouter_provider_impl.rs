@@ -584,10 +584,20 @@ impl Provider for OpenRouterProvider {
             .and_then(|effort| effort.clone());
         if let Some(stored_effort) = stored_effort
             && !jcode_base::prompt::is_swarm_effort(&stored_effort)
-            && !self.available_efforts().contains(&stored_effort.as_str())
             && let Ok(mut effort) = self.reasoning_effort.try_write()
         {
-            *effort = None;
+            // Re-canonicalize into the new model's vocabulary instead of
+            // dropping anything not literally selectable there: an OpenAI
+            // "xhigh" carried onto a DeepSeek model clamps to "max", while
+            // a value with no canonical form (e.g. "minimal" on DeepSeek)
+            // still clears.
+            *effort = if self.available_efforts().contains(&stored_effort.as_str()) {
+                Some(stored_effort)
+            } else if self.supports_any_reasoning_effort() {
+                self.normalize_reasoning_effort_for_self(&stored_effort)
+            } else {
+                None
+            };
         }
 
         Ok(())
@@ -610,13 +620,13 @@ impl Provider for OpenRouterProvider {
             );
         }
         let requested = effort.trim().to_ascii_lowercase();
-        let mut accepted = self.available_efforts().contains(&requested.as_str());
-        if !self.supports_deepseek_reasoning_effort()
-            && !self.supports_openai_reasoning_effort()
-            && requested == "max"
-        {
-            accepted = true;
-        }
+        // Accept anything the active vocabulary can canonicalize, not only
+        // exact selectable rungs: DeepSeek "xhigh" clamps to "max" (its
+        // highest supported tier) and unified OpenRouter "max" aliases to
+        // "xhigh", matching `normalize_reasoning_effort_for_self` and the
+        // request-building path instead of rejecting them here.
+        let accepted = self.available_efforts().contains(&requested.as_str())
+            || self.normalize_reasoning_effort_for_self(&requested).is_some();
         if !requested.is_empty() && !accepted {
             anyhow::bail!(
                 "Reasoning effort '{}' is not supported by the current model/profile (available: {})",

@@ -148,6 +148,23 @@ fn test_should_auto_update_dev_build() {
 }
 
 #[test]
+fn no_auto_update_env_parsing_is_cross_platform_and_value_aware() {
+    for value in [None, Some(""), Some("   "), Some("0"), Some("false"), Some(" FALSE "), Some("no"), Some("off")] {
+        assert!(!no_auto_update_requested(value), "{value:?} must not disable");
+    }
+    for value in [Some("1"), Some("true"), Some("TRUE"), Some("yes"), Some("anything")] {
+        assert!(no_auto_update_requested(value), "{value:?} must disable");
+    }
+    // Disabled short-circuits before the executable/git-repo probe runs.
+    assert!(!should_auto_update_with(
+        no_auto_update_requested(Some("1")),
+        true,
+        || panic!("current exe must not be probed when auto-update is disabled"),
+        |_| panic!("skip reason must not be logged when disabled"),
+    ));
+}
+
+#[test]
 fn git_managed_auto_update_skip_logs_actionable_explanation() {
     let temp = tempfile::tempdir().expect("temporary directory");
     let managed_root = temp.path().join("managed");

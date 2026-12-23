@@ -831,11 +831,15 @@ impl OpenRouterProvider {
         strict_openai_schema: bool,
     ) -> bool {
         if self.supports_deepseek_reasoning_effort() {
-            let effort = match effort {
-                "minimal" => "low",
-                "xhigh" => "high",
-                other => other,
+            // One canonical DeepSeek normalization for every path. Live
+            // verification on magpie:opencode-go/deepseek-v4.1-flash shows
+            // "max" is accepted with no warnings, while "xhigh" is not a
+            // DeepSeek tier: clamp it to the highest supported tier ("max")
+            // here too, instead of the old local clamp to "high".
+            let Some(effort) = Self::normalize_reasoning_effort(effort) else {
+                return false;
             };
+            let effort = effort.as_str();
             // Opted-in compatible endpoints may require explicit `none` to disable thinking.
             // Preserve omission for built-in and heuristic provider contracts.
             if effort == "none" && self.reasoning_effort_support != Some(true) {
@@ -1046,11 +1050,15 @@ impl OpenRouterProvider {
         }
         match value.as_str() {
             "none" | "low" | "medium" | "high" | "max" | "swarm" => Some(value),
-            // Match the existing OpenAI UX: accept unknown non-empty effort values
-            // by snapping to the strongest setting instead of rejecting the command.
+            // DeepSeek has no "xhigh" tier (verified live on
+            // magpie:opencode-go/deepseek-v4.1-flash: "max" works untouched,
+            // "xhigh" is dropped). Clamp the OpenAI-style alias to the
+            // highest supported DeepSeek tier instead of returning None
+            // here while other paths clamped to "high" or rejected it.
+            "xhigh" => Some("max".to_string()),
             other => {
                 jcode_base::logging::info(&format!(
-                    "Warning: Ignoring unsupported DeepSeek reasoning effort '{}'; expected none|low|medium|high|max.",
+                    "Warning: Ignoring unsupported DeepSeek reasoning effort '{}'; expected none|low|medium|high|max (xhigh aliases to max).",
                     other
                 ));
                 None

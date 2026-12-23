@@ -124,13 +124,23 @@ fn delegated_work_waits_without_nagging_the_root_or_hiding_independent_work() {
     assert!(message.contains("root work"));
     assert!(!message.contains("finish remote work"));
     snapshot.running_workers.clear();
-    assert!(
-        next_followup(&mut state, &snapshot)
-            .follow_up
-            .unwrap()
-            .message
-            .contains("finish remote work")
-    );
+    // Wave 1: the worker-owned todo stays externally assigned even with no
+    // worker running, so the follow-up only surfaces the root-owned work.
+    let message = next_followup(&mut state, &snapshot)
+        .follow_up
+        .unwrap()
+        .message;
+    assert!(message.contains("root work"));
+    assert!(!message.contains("finish remote work"));
+    // A snapshot holding only the worker-owned todo never pokes this
+    // session; it reports the external assignment instead.
+    let mut worker_only = snapshot.clone();
+    worker_only
+        .todos
+        .retain(|todo| todo.assigned_to.as_deref() == Some("worker"));
+    let decision = next_followup(&mut state, &worker_only);
+    assert!(decision.follow_up.is_none());
+    assert!(decision.notice.unwrap().contains("assigned to worker"));
 }
 
 #[test]
