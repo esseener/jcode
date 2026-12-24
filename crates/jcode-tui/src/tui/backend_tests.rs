@@ -1,6 +1,60 @@
 use super::*;
 use std::time::Duration;
 
+#[tokio::test]
+async fn hosted_reload_only_confirms_the_target_history_and_replays_it_in_order() -> Result<()> {
+    use serde_json::json;
+    let exact = json!({"type":"history","id":7,"session_id":"expected","messages":[]});
+    let mut partial = exact.clone();
+    partial["messages_base_count"] = json!(3);
+    for (reply, ok) in [
+        (json!(null), false),
+        (
+            json!({"type":"error","id":7,"message":"not available"}),
+            false,
+        ),
+        (
+            json!({"type":"history","id":1,"session_id":"expected","messages":[]}),
+            false,
+        ),
+        (
+            json!({"type":"history","id":7,"session_id":"other","messages":[]}),
+            false,
+        ),
+        (partial, false),
+        (exact, true),
+    ] {
+        let mut remote = RemoteConnection::dummy();
+        let mut peer = remote.take_dummy_peer().unwrap();
+        peer.write_all(b"{\"type\":\"ack\",\"id\":7}\n").await?;
+        if !reply.is_null() {
+            peer.write_all(format!("{reply}\n").as_bytes()).await?;
+        }
+        peer.shutdown().await?;
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            remote.confirm_relay_handoff(7, "expected"),
+        )
+        .await?;
+        assert_eq!(result.is_ok(), ok, "{reply}");
+        if ok {
+            assert!(matches!(
+                remote.next_event().await,
+                RemoteRead::Event(ServerEvent::Ack { id: 7 })
+            ));
+            assert!(matches!(
+                remote.next_event().await,
+                RemoteRead::Event(ServerEvent::History { id: 7, .. })
+            ));
+            assert!(matches!(
+                remote.next_event().await,
+                RemoteRead::Disconnected(_)
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn initial_model_reply(id: u64, error: Option<&str>) -> ServerEvent {
     ServerEvent::ModelChanged {
         id,
@@ -495,7 +549,7 @@ async fn account_usage_poll_sends_once_and_filters_control_done() {
     let mut stray = 0;
     let done = serde_json::to_vec(&ServerEvent::Done { id }).unwrap();
     assert!(matches!(
-        remote.classify_protocol_line(done, &mut stray),
+        remote.classify_protocol_line(&done, &mut stray),
         LineOutcome::Skip
     ));
 }
@@ -916,10 +970,13 @@ async fn take_buffered_line_shrinks_oversized_read_buffer() {
     remote.read_buffer.extend_from_slice(b"{\"partial");
     assert!(remote.read_buffer.capacity() > READ_BUFFER_SHRINK_THRESHOLD);
 
-    let line = remote
-        .take_buffered_line()
+    let len = remote
+        .take_buffered_line(|conn, line| {
+            assert_eq!(line.as_ptr(), conn.read_buffer.as_ptr());
+            line.len()
+        })
         .expect("large buffered line should be returned");
-    assert_eq!(line.len(), large_len);
+    assert_eq!(len, large_len);
     assert_eq!(remote.read_buffer, b"{\"partial");
     assert!(
         remote.read_buffer.capacity() <= READ_BUFFER_RETAIN_CAPACITY,
@@ -937,10 +994,9 @@ async fn take_buffered_line_keeps_capacity_for_small_buffers() {
     let capacity = remote.read_buffer.capacity();
     remote.read_buffer.extend_from_slice(b"hello\n");
 
-    let line = remote
-        .take_buffered_line()
+    remote
+        .take_buffered_line(|_, line| assert_eq!(line, b"hello"))
         .expect("buffered line should be returned");
-    assert_eq!(line, b"hello");
     assert_eq!(
         remote.read_buffer.capacity(),
         capacity,
@@ -962,27 +1018,41 @@ async fn take_buffered_line_keeps_capacity_while_backlog_remains() {
     }
     let capacity = remote.read_buffer.capacity();
 
-    let first = remote
-        .take_buffered_line()
+    remote
+        .take_buffered_line(|_, line| assert_eq!(line.len(), line_len))
         .expect("first buffered line should be returned");
-    assert_eq!(first.len(), line_len);
     assert_eq!(
         remote.read_buffer.capacity(),
         capacity,
         "capacity must be retained while a large backlog remains buffered"
     );
 
-    remote
-        .take_buffered_line()
-        .expect("second buffered line should be returned");
-    remote
-        .take_buffered_line()
-        .expect("third buffered line should be returned");
+    for _ in 0..2 {
+        remote
+            .take_buffered_line(|_, line| assert_eq!(line.len(), line_len))
+            .expect("a buffered line should be returned");
+    }
     assert!(
         remote.read_buffer.capacity() <= READ_BUFFER_RETAIN_CAPACITY,
         "read_buffer should shrink once the backlog drains, capacity={}",
         remote.read_buffer.capacity()
     );
+}
+
+#[tokio::test]
+async fn next_event_consumes_bad_bytes_and_preserves_the_following_frame() {
+    let mut remote = RemoteConnection::dummy();
+    remote.read_buffer = vec![0xff; READ_BUFFER_SHRINK_THRESHOLD - 1];
+    remote.read_buffer.push(b'\n');
+    remote
+        .read_buffer
+        .extend_from_slice(crate::protocol::encode_event(&ServerEvent::Done { id: 50 }).as_bytes());
+    assert!(matches!(
+        remote.next_event().await,
+        RemoteRead::Event(ServerEvent::Done { id: 50 })
+    ));
+    assert!(remote.read_buffer.is_empty());
+    assert!(remote.read_buffer.capacity() <= READ_BUFFER_RETAIN_CAPACITY);
 }
 
 #[test]

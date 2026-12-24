@@ -1,7 +1,9 @@
 //! Completed-turn telemetry. Only the executor can supply usage. The compact
 //! records live outside tenant storage and status never parses transcript bodies.
 mod backfill;
+pub(super) mod resolutions;
 mod stable_release;
+mod status;
 use super::valid_session_id;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -30,10 +32,16 @@ pub struct TurnUsage {
     pub api_cost_usd: Option<f64>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionErrorSnapshot {
     pub message: String,
     pub at_unix_s: u64,
+    /// Opaque occurrence, not a fingerprint of the reason. Empty on old gateways.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub occurrence_id: String,
+    /// Joined only onto authenticated status copies, never saved with usage.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolution: Option<resolutions::ErrorResolution>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -100,6 +108,7 @@ struct Record {
 }
 
 pub(super) struct UsageRecords {
+    pub(super) projection: status::Projection,
     historical_without_record: BTreeSet<(String, String)>,
     releases: stable_release::Cache,
     dir: PathBuf,
@@ -187,6 +196,14 @@ fn read_record(dir: &Path, name: &str) -> Option<Record> {
     row.plan_title = row.plan_title.as_deref().and_then(|s| preview(s, 256));
     if let Some(error) = &mut row.last_error {
         error.message = jcode_provider_metadata::redact_key_tokens(&error.message).into_owned();
+        error.resolution = None;
+        if error.occurrence_id.is_empty() {
+            // Stable across reloads and rolling generations, without rewriting
+            // legacy files or confusing two tenants with the same session ID.
+            use sha2::{Digest, Sha256};
+            let digest = Sha256::digest(format!("{name}:{}:{}", error.at_unix_s, error.message));
+            error.occurrence_id = hex::encode(&digest[..16]);
+        }
     }
     Some(record)
 }
@@ -194,6 +211,7 @@ fn read_record(dir: &Path, name: &str) -> Option<Record> {
 impl UsageRecords {
     pub(super) fn load(root: &Path) -> Self {
         let dir = root.join("gateway-session-usage");
+        let projection = status::Projection::new(&dir);
         let mut rows = BTreeMap::new();
         if let Ok(entries) = fs::read_dir(&dir) {
             for entry in entries.flatten() {
@@ -214,6 +232,7 @@ impl UsageRecords {
             }
         }
         Self {
+            projection,
             historical_without_record: BTreeSet::new(),
             dir,
             rows,
@@ -234,11 +253,13 @@ impl UsageRecords {
     /// prompt, completed a turn or served an error since this process started.
     /// A continuation must inherit the original submission, never count it again.
     pub(super) fn refresh(&mut self, tenant: &str, session: &str) {
-        if let Some(record) = read_record(&self.dir, &record_name(tenant, session))
+        let name = record_name(tenant, session);
+        if let Some(record) = read_record(&self.dir, &name)
             && record.row.tenant_id == tenant
             && record.row.session_id == session
         {
             let key = (tenant.to_owned(), session.to_owned());
+            self.projection.unsaved.remove(&name);
             self.historical_without_record.remove(&key);
             self.rows.insert(key, record);
         }
@@ -313,6 +334,8 @@ impl UsageRecords {
         record.row.last_error = Some(SessionErrorSnapshot {
             message: preview(&format!("{code}: {detail}"), 600).unwrap_or_else(|| status.into()),
             at_unix_s: super::now_unix_s(),
+            occurrence_id: uuid::Uuid::new_v4().simple().to_string(),
+            resolution: None,
         });
         self.store(key, record);
     }
@@ -386,16 +409,20 @@ impl UsageRecords {
         self.store(key, record);
     }
     fn store(&mut self, key: (String, String), record: Record) {
+        let name = record_name(&key.0, &key.1);
         let persist = || -> anyhow::Result<()> {
             fs::create_dir_all(&self.dir)?;
             let mut file = tempfile::NamedTempFile::new_in(&self.dir)?;
             serde_json::to_writer(&mut file, &record)?;
             file.as_file().sync_all()?;
-            file.persist(self.dir.join(record_name(&key.0, &key.1)))?;
+            file.persist(self.dir.join(&name))?;
             Ok(())
         };
         if let Err(e) = persist() {
+            self.projection.unsaved.insert(name);
             crate::gateway::oplog::log(format!("gateway session usage write failed: {e:#}"));
+        } else {
+            self.projection.unsaved.remove(&name);
         }
         self.rows.insert(key, record);
     }

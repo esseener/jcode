@@ -54,6 +54,7 @@ pub mod session_index;
 mod session_usage;
 pub use serving::{live_serving_reporter, report_live_served_account, valid_served_model};
 mod turn_log;
+pub use session_usage::resolutions::ErrorResolution;
 pub use session_usage::{SessionErrorSnapshot, SessionUsageSnapshot, TurnUsage};
 pub use turn_log::TurnLogEntry;
 mod turn_stream;
@@ -62,6 +63,7 @@ pub use turns::VaultRouteError;
 mod usage;
 mod vault_exchange;
 mod vault_routes;
+mod worker;
 use admin_session::{admin_awaiting_admission, admin_session_path};
 pub use cancellation::{
     InterleaveRequest, LiveInterleaves, LiveTurnEvent, LiveTurnProgress, LiveVaultSync,
@@ -82,9 +84,8 @@ pub use usage::{TenantEntitlementSnapshot, set_verified_account, set_verified_al
 pub use vault_routes::{LiveVaultRoutes, account_oauth_mode};
 
 pub const WORKER_UPGRADE_PROTOCOL: &str = "jcode-exec-worker";
-/// Lifetime of gateway-minted Auth Proxy grants used while executing a turn.
-/// Long agentic turns must not outlive their credential lookups.
-const INTERNAL_TURN_GRANT_TTL_SECS: u64 = 24 * 3600;
+/// Fixed request and legacy boot grant. Metered BYOK lookups use short grants.
+const FIXED_PROXY_GRANT_TTL_SECS: u64 = 24 * 3600;
 pub const WORKDIR_HEADER: &str = "x-jcode-workdir";
 /// Name of the execution environment a worker provides (e.g. laptop hostname).
 pub const ENV_NAME_HEADER: &str = "x-jcode-env";
@@ -208,16 +209,19 @@ pub const STREAM_TURN_HEADER: &str = "x-jcode-stream-turn";
 /// Older /result clients reject unknown receipt fields. Only a value of `1`
 /// opts this read into serving-model metadata. POST and /progress are additive.
 pub const SERVING_MODEL_HEADER: &str = "x-jcode-serving-model";
+/// Native recovery: a passive worker proof or an already delivered SSE prefix.
+/// Older gateways ignore this request and return the full snapshot.
+pub const PROGRESS_FROM_HEADER: &str = "x-jcode-progress-from";
 
 mod capabilities;
 pub use capabilities::{
-    CAP_ACCOUNT_ROUTING_V1, CAP_ENV_SANDBOX_V1, CAP_EXACT_ROUTE_V1, CAP_EXEC_WORKER_V1,
-    CAP_IDLE_CLOSE_V1, CAP_JARVIS_V1, CAP_LIVE_OAUTH_V1, CAP_LIVE_VAULT_ROUTES_V1,
-    CAP_MOBILE_CLOUD_V1, CAP_MOBILE_DEVICE_V1, CAP_NATIVE_CONTINUITY_V1, CAP_OUTPUT_CHUNK_V1,
-    CAP_PROBE_ENV_V1, CAP_RUN_HOOK_V1, CAP_TOOL_SCOPE_V1, CAP_TURN_CANCEL_V1, CAP_TURN_CONTEXT_V1,
-    CAP_TURN_CONTROLS_V1, CAP_TURN_PROGRESS_V1, CAP_TURN_RECOVERY_V1, CAP_TURN_STREAM_V1,
-    CAP_TURNS_V1, CAP_VIDEO_INPUT_V1, CAP_WORKER_CALLBACKS_V1, CAP_WORKER_INFERENCE_V1,
-    HOSTED_NO_REPLAY, SERVER_SUPPORTED_CAPABILITIES, check_capabilities,
+    CAP_ACCOUNT_ROUTING_V1, CAP_BASH_TERMINAL_V1, CAP_ENV_SANDBOX_V1, CAP_EXACT_ROUTE_V1,
+    CAP_EXEC_WORKER_V1, CAP_IDLE_CLOSE_V1, CAP_JARVIS_V1, CAP_LIVE_OAUTH_V1,
+    CAP_LIVE_VAULT_ROUTES_V1, CAP_MOBILE_CLOUD_V1, CAP_MOBILE_DEVICE_V1, CAP_NATIVE_CONTINUITY_V1,
+    CAP_OUTPUT_CHUNK_V1, CAP_PROBE_ENV_V1, CAP_RUN_HOOK_V1, CAP_TOOL_SCOPE_V1, CAP_TURN_CANCEL_V1,
+    CAP_TURN_CONTEXT_V1, CAP_TURN_CONTROLS_V1, CAP_TURN_PROGRESS_V1, CAP_TURN_RECOVERY_V1,
+    CAP_TURN_STREAM_V1, CAP_TURNS_V1, CAP_VIDEO_INPUT_V1, CAP_WORKER_CALLBACKS_V1,
+    CAP_WORKER_INFERENCE_V1, HOSTED_NO_REPLAY, SERVER_SUPPORTED_CAPABILITIES, check_capabilities,
 };
 
 mod turn_types;
@@ -244,8 +248,16 @@ pub type TurnExecutor = Arc<
         + Sync,
 >;
 
-/// The final argument is this connection's explicit `probe_env.v1` offer.
-/// Do not infer it from a turn's capabilities or a previous connection.
+/// Features offered on this specific upgraded connection. A turn's header,
+/// a version number or a previous binding is not sufficient.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
+pub struct WorkerCapabilities {
+    pub probe: bool,
+    // Preserve the recovery fingerprint for older workers across a roll.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub bash_terminal: bool,
+}
+
 pub type WorkerAttachHandler = Arc<
     dyn Fn(
             TenantContext,
@@ -254,7 +266,7 @@ pub type WorkerAttachHandler = Arc<
             Option<String>,
             Option<String>,
             Option<String>,
-            bool,
+            WorkerCapabilities,
         ) -> Pin<Box<dyn Future<Output = ()> + Send>>
         + Send
         + Sync,
@@ -409,14 +421,20 @@ impl ServerlessGateway {
             Vec::new()
         };
         let mut initial_metrics = GatewayMetrics::new(proxy_endpoint.clone(), storage_root.clone());
+        #[cfg(target_os = "linux")]
+        if !recovery_enabled(recover.as_deref()) && addr.ip() == std::net::Ipv4Addr::LOCALHOST {
+            initial_metrics.phone_peers = continuity::phone::Peers::configured(
+                operator_setting("JCODE_SERVERLESS_PHONE_PEERS")?.as_deref(),
+                addr.port(),
+            )?;
+        }
         let idle = idle::Policy::parse(operator_setting("JCODE_SERVERLESS_IDLE_CLOSE_SECS")?)?;
         if !cfg!(test) {
             initial_metrics.session_usage.start_release_refresh();
         }
-        handlers.turn_executor = handlers
-            .turn_executor
-            .take()
-            .map(|executor| initial_metrics.hardware.wrap(executor));
+        handlers.turn_executor = handlers.turn_executor.take().map(|executor| {
+            TenantContext::with_turn_grants(initial_metrics.hardware.wrap(executor), signer.clone())
+        });
         initial_metrics.idle = idle.clone();
         let metrics = Arc::new(StdMutex::new(initial_metrics));
 
@@ -432,6 +450,11 @@ impl ServerlessGateway {
             let admission = handlers.turn_admission.clone();
             tokio::spawn(async move {
                 for cp in recovered {
+                    // Never bootstrap a proxy grant from a request field. The
+                    // saved proof is checked again under the session lease.
+                    let Some(grant_provider) = cp.grant_provider.as_deref() else {
+                        continue;
+                    };
                     let tid = match TenantId::remote(&cp.tenant_id) {
                         Ok(tid) => tid,
                         Err(error) => {
@@ -446,8 +469,8 @@ impl ServerlessGateway {
                         &storage_root_bg,
                         proxy_endpoint_bg.clone(),
                         &signer_bg,
-                        &cp.provider,
-                        INTERNAL_TURN_GRANT_TTL_SECS,
+                        grant_provider,
+                        FIXED_PROXY_GRANT_TTL_SECS,
                     ) {
                         Ok(ctx) => ctx,
                         Err(error) => {
@@ -646,7 +669,7 @@ async fn handle_request(
                     .await;
                 };
                 turn_account = Some(SecretString::new(value));
-            } else if key.starts_with("x-jcode-continuity-") {
+            } else if key.starts_with("x-jcode-continuity-") || key == "x-jcode-phone-local" {
                 if !viewer.record(&key, val) {
                     return respond(
                         &mut stream,
@@ -704,11 +727,22 @@ async fn handle_request(
             } else if key == "x-jcode-resume" {
                 migration.resume = Some(val.to_owned());
             } else if key == TURN_ID_HEADER {
+                if turn_id_header.is_some() {
+                    return respond(
+                        &mut stream,
+                        "400 Bad Request",
+                        "text/plain",
+                        b"duplicate turn id",
+                    )
+                    .await;
+                }
                 turn_id_header = Some(val.to_string());
             } else if key == SUPERSEDE_STALE_TURN_HEADER {
                 supersede_stale_turn = Some(val.to_owned());
             } else if key == STREAM_TURN_HEADER {
                 stream_turn = val == "1";
+            } else if key == PROGRESS_FROM_HEADER {
+                receipts.set_progress_read(val);
             } else if key == SERVING_MODEL_HEADER {
                 receipts.serving_model = val == "1";
             } else if key == "x-jcode-execution-environments" {
@@ -935,12 +969,25 @@ async fn handle_request(
                 Some(_) => {}
             }
         }
-        let mut snap = metrics.lock().unwrap_or_else(|e| e.into_inner()).snapshot(
-            handlers
-                .admin_token
-                .as_ref()
-                .is_some_and(|t| !t.expose().is_empty()),
-        );
+        let authenticated = handlers
+            .admin_token
+            .as_ref()
+            .is_some_and(|t| !t.expose().is_empty());
+        let (mut snap, projection) = {
+            let mut metrics = metrics.lock().unwrap_or_else(|e| e.into_inner());
+            (
+                metrics.snapshot(authenticated),
+                authenticated.then(|| metrics.session_usage.projection.clone()),
+            )
+        };
+        if let Some(projection) = projection {
+            session_usage::resolutions::annotate(
+                storage_root.clone(),
+                projection,
+                &mut snap.session_usage,
+            )
+            .await?;
+        }
         let proxy_addr = proxy_endpoint
             .strip_prefix("http://")
             .unwrap_or(proxy_endpoint.as_str());
@@ -987,7 +1034,12 @@ async fn handle_request(
         return respond(&mut stream, "200 OK", "application/json", &json).await;
     }
 
-    if method == "POST" && matches!(path, "/v1/admin/drain" | "/v1/admin/undrain") {
+    if method == "POST"
+        && matches!(
+            path,
+            "/v1/admin/drain" | "/v1/admin/undrain" | "/v1/admin/error-resolution"
+        )
+    {
         if !handlers.admin_token.as_ref().is_some_and(|expected| {
             !expected.expose().is_empty()
                 && admin_token_hdr
@@ -1001,6 +1053,9 @@ async fn handle_request(
                 b"admin token required",
             )
             .await;
+        }
+        if path == "/v1/admin/error-resolution" {
+            return session_usage::resolutions::serve(&mut stream, storage_root, &body).await;
         }
         let draining = path == "/v1/admin/drain";
         metrics
@@ -1319,17 +1374,15 @@ async fn handle_request(
             )
             .await;
     }
-    // The client grant only proves who is calling. Turns can outlive it (the
-    // client renews only when under a minute remains), so mid-turn Auth Proxy
-    // calls used to fail with 403. Mint a gateway-internal grant that covers
-    // the whole turn. It never leaves this host.
-    let Ok(ctx) = TenantContext::hosted(
+    // This fixed grant serves ordinary requests, not the lifetime of a turn.
+    // Only the metered executor can renew the authenticated grant's exact scope.
+    let Ok(mut ctx) = TenantContext::hosted(
         tenant_id,
         &storage_root,
         proxy_endpoint,
         &signer,
         &grant_provider,
-        INTERNAL_TURN_GRANT_TTL_SECS,
+        FIXED_PROXY_GRANT_TTL_SECS,
     ) else {
         return respond(
             &mut stream,
@@ -1339,6 +1392,7 @@ async fn handle_request(
         )
         .await;
     };
+    ctx.grant_provider = Some(grant_provider.clone());
 
     if method == "POST"
         && matches!(
@@ -1407,6 +1461,40 @@ async fn handle_request(
     }
 
     if let Some(rest) = path.strip_prefix("/v1/sessions/") {
+        // Reserve marked turn requests before any desktop read or worker
+        // routing. A malformed view must not claim the original /result or
+        // fall through to an unfiltered progress response.
+        if viewer.mobile
+            && let Some((session, tail)) = rest.split_once("/turns/")
+        {
+            let Some(request) =
+                continuity::phone::Request::parse(session, tail, method, &body, &viewer)
+                    .filter(|_| turn_id_header.is_none())
+            else {
+                return respond(
+                    &mut stream,
+                    "404 Not Found",
+                    "text/plain",
+                    b"no phone route",
+                )
+                .await;
+            };
+            return request
+                .handle(&mut stream, &ctx, &grant_provider, &token, &metrics)
+                .await;
+        }
+        #[cfg(target_os = "linux")]
+        if method == "GET"
+            && body.is_empty()
+            && let Some((session, tail)) = rest.split_once("/turns/")
+            && let Some((turn, endpoint)) = tail.split_once('/')
+            && worker::owner::route_read(
+                &stream, &ctx, session, turn, endpoint, &receipts, &metrics,
+            )
+            .await
+        {
+            return Ok(());
+        }
         if let Some(id) = rest.strip_suffix("/continuity") {
             return continuity::observe(
                 &mut stream,
@@ -1442,6 +1530,7 @@ async fn handle_request(
                 method,
                 session_id,
                 turn_id,
+                receipts.probe(),
                 &metrics,
             )
             .await;
@@ -1469,6 +1558,7 @@ async fn handle_request(
                 method,
                 session_id,
                 turn_id,
+                (!viewer.local_only).then_some(token.as_str()),
                 &metrics,
             )
             .await;
@@ -1532,65 +1622,32 @@ async fn handle_request(
                     .as_deref()
                     .is_some_and(|caps| caps.split(',').any(|cap| cap.trim() == name))
             };
-            // Only on-demand clients promise not to reconnect automatically on EOF.
-            let idle = offers(CAP_IDLE_CLOSE_V1)
-                .then(|| {
-                    metrics
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .idle
-                        .track(ctx.tenant_id().as_key(), session_id, false)
-                })
-                .flatten();
-            let shutdown = if idle.is_some() {
-                let socket = stream.into_std()?;
-                let control = socket.try_clone()?;
-                stream = TcpStream::from_std(socket)?;
-                Some(control)
-            } else {
-                None
-            };
-            let switch_resp = format!(
-                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: {WORKER_UPGRADE_PROTOCOL}\r\nConnection: Upgrade\r\n\r\n"
-            );
-            stream.write_all(switch_resp.as_bytes()).await?;
-            stream.flush().await?;
-            let connection = {
-                let mut m = metrics.lock().unwrap_or_else(|e| e.into_inner());
-                m.worker_opened(WorkerSnapshot {
-                    tenant_id: ctx.tenant_id().as_key().to_string(),
-                    session_id: session_id.to_string(),
-                    workdir: workdir_header.clone(),
-                    connected_at_unix_s: now_unix_s(),
-                    idle_since_unix_s: None,
-                })
-            };
-            let attached = attach(
-                ctx,
-                session_id.to_string(),
-                stream,
-                workdir_header,
-                env_name_header,
-                client_env_header,
-                offers(CAP_PROBE_ENV_V1),
-            );
-            tokio::pin!(attached);
-            if let (Some(idle), Some(socket)) = (idle, shutdown) {
-                tokio::select! {
-                    () = &mut attached => {},
-                    result = idle.close_when_idle(socket) => {
-                        if let Err(error) = result { crate::gateway::oplog::log(format!("gateway idle shutdown: {error}")); }
-                        attached.await;
-                    }
-                }
-            } else {
-                attached.await;
+            if turn_id_header.is_some() && !body.is_empty() {
+                return respond(
+                    &mut stream,
+                    "400 Bad Request",
+                    "text/plain",
+                    b"unexpected worker body",
+                )
+                .await;
             }
-            metrics
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .worker_closed(connection);
-            return Ok(());
+            let binding = worker::Binding {
+                ctx,
+                session: session_id.to_owned(),
+                offer: worker::Offer {
+                    provider: grant_provider,
+                    workdir: workdir_header,
+                    name: env_name_header,
+                    client: client_env_header,
+                    idle_close: offers(CAP_IDLE_CLOSE_V1),
+                    capabilities: WorkerCapabilities {
+                        probe: offers(CAP_PROBE_ENV_V1),
+                        bash_terminal: offers(CAP_BASH_TERMINAL_V1),
+                    },
+                },
+                attach,
+            };
+            return worker::upgrade(stream, binding, turn_id_header.as_deref(), metrics).await;
         }
         if let Some((session_id, action)) = rest.rsplit_once('/')
             && matches!(action, "turn" | "resume" | "scoped-turn" | "scoped-resume")

@@ -11,8 +11,20 @@ use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 
 const PREFIX: &str = "jcode-sl-";
+const CURRENT: &[u8] = b"jcode-interactive-relay-v3";
+const NATIVE_PROTOCOLS: &[&str] = &[
+    jcode_serverless::gateway::CAP_NATIVE_CONTINUITY_V1,
+    "desktop.reconcile-turn.v2",
+];
+#[cfg(any(test, target_os = "linux"))]
+const PREVIOUS: &[u8] = b"jcode-interactive-relay-v2";
 pub(super) const SOCKET_ENV: &str = "JCODE_SERVERLESS_POOL_SOCKET";
 pub(crate) const PROVIDER_ENV: &str = "JCODE_SERVERLESS_POOL_PROVIDER";
+
+#[cfg(target_os = "linux")]
+mod reload;
+#[cfg(target_os = "linux")]
+pub use reload::{select_for_reload, verify_reload_destination};
 
 /// Reserve just the generated namespace. A secondary client that inherited
 /// only JCODE_SOCKET can attach, but must never replace a dead relay with a
@@ -38,8 +50,11 @@ pub fn launch_provider(socket: &Path) -> Result<String> {
         "Cannot restart this serverless daemon without its launch context. Relaunch with --serverless."
     );
     let provider = jcode_env::var(PROVIDER_ENV).context("Missing serverless launch provider")?;
+    let matches = socket == pool_path(&provider)?;
+    #[cfg(target_os = "linux")]
+    let matches = matches || reload::handoff_path(&provider).is_ok_and(|path| path == socket);
     ensure!(
-        socket == pool_path(&provider)?,
+        matches,
         "Serverless launch settings changed. Relaunch with --serverless."
     );
     Ok(provider)
@@ -48,7 +63,10 @@ pub fn launch_provider(socket: &Path) -> Result<String> {
 /// Move the background launch from its private fallback to the authenticated
 /// socket. Never bind a local fallback at a shared serverless address.
 pub fn select(provider: &str) -> Result<()> {
-    let path = pool_path(provider)?;
+    select_path(provider, pool_path(provider)?)
+}
+
+fn select_path(provider: &str, path: PathBuf) -> Result<()> {
     let path = path
         .to_str()
         .context("Invalid serverless runtime directory")?;
@@ -63,16 +81,17 @@ pub fn select(provider: &str) -> Result<()> {
 // the same account, a quota update, a different --model nor a different cwd
 // changes the identity. Slot order matters for implicit OAuth selection.
 fn pool_path(provider: &str) -> Result<PathBuf> {
-    // An older desktop relay can accept the same Subscribe but send the
-    // prompt without a durable witness. Let its existing windows drain.
+    // The first reconcile-turn relay competes with its own reopen observer.
+    // Let its existing windows drain without routing new clients to it.
     // This identifies the local relay, not the gateway's live capabilities.
-    pool_path_for_relay(
-        provider,
-        &[jcode_serverless::gateway::CAP_NATIVE_CONTINUITY_V1],
-    )
+    pool_path_for_relay(provider, CURRENT, NATIVE_PROTOCOLS)
 }
 
-fn pool_path_for_relay(provider: &str, native_protocols: &[&str]) -> Result<PathBuf> {
+fn pool_path_for_relay(
+    provider: &str,
+    generation: &[u8],
+    native_protocols: &[&str],
+) -> Result<PathBuf> {
     ensure!(
         jcode_env::var(SERVERLESS_RUNTIME_ENV).is_ok_and(|v| v == "serverless")
             && jcode_env::var(SERVERLESS_GRANT_ENV).is_ok_and(|v| !v.trim().is_empty())
@@ -87,9 +106,10 @@ fn pool_path_for_relay(provider: &str, native_protocols: &[&str]) -> Result<Path
         hash.update((value.len() as u64).to_le_bytes());
         hash.update(value);
     };
-    // A v1 relay ignores SetRoute.retry_failed_input and cannot distinguish
-    // pinned quota failures. Let existing clients drain on their own relay.
-    field(b"jcode-interactive-relay-v2");
+    // Previous relays can report an already forwarded interrupt as locally
+    // cancelled. Keep existing windows attached, but never trust that verdict
+    // when a new client decides whether to send a follow-up automatically.
+    field(generation);
     field(runtime.as_os_str().as_encoded_bytes());
     field(home.as_os_str().as_encoded_bytes());
     field(provider.as_bytes());
@@ -247,7 +267,7 @@ mod tests {
     use crate::serverless_client::ServerlessGatewayProvider;
     use jcode_env::EnvVarGuard as Env;
 
-    fn context(root: &Path) -> Vec<Env> {
+    pub(super) fn context(root: &Path) -> Vec<Env> {
         vec![
             Env::set("JCODE_RUNTIME_DIR", root.join("run")),
             Env::set(SERVERLESS_RUNTIME_ENV, "serverless"),
@@ -351,15 +371,25 @@ mod tests {
                 let _provider = Env::set(SERVERLESS_PROVIDER_ENV, provider);
                 // Before continuity, the relay already supported scoped tools
                 // and the managed native sandbox. Neither proves receipt support.
-                let old = pool_path_for_relay("auto", &[])?;
+                let continuity = jcode_serverless::gateway::CAP_NATIVE_CONTINUITY_V1;
                 select("auto")?;
                 let fresh = crate::server::socket_path();
-                assert_eq!(old == fresh, provider == "worker");
                 let _renewed = Env::set(SERVERLESS_GRANT_ENV, "another-grant");
                 assert_eq!(launch_provider(&fresh)?, "auto");
-                if provider != "worker" {
-                    let _old = Env::set(SOCKET_ENV, &old);
-                    assert!(launch_provider(&old).is_err());
+                for protocols in [
+                    &[][..],
+                    &[continuity],
+                    &[continuity, "desktop.stop-check.v1"],
+                    &[continuity, "desktop.stop-check.v2"],
+                    &[continuity, "desktop.reconcile-turn.v1"],
+                ] {
+                    for generation in [PREVIOUS, CURRENT] {
+                        let old = pool_path_for_relay("auto", generation, protocols)?;
+                        let shared = generation == CURRENT && provider == "worker";
+                        assert_eq!(old == fresh, shared);
+                        let _old = Env::set(SOCKET_ENV, &old);
+                        assert_eq!(launch_provider(&old).is_ok(), shared);
+                    }
                 }
             }
         }

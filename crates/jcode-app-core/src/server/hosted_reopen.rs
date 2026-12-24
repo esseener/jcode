@@ -1,11 +1,191 @@
-//! Check a cold restore or an idle reattach before its initial History. A live
-//! daemon turn already has a receipt reader: never wait behind its agent lock,
-//! replace its worker, or start a competing observer.
+//! Check a cold restore, idle reattach or witnessed follow-up. A live daemon
+//! turn already has a receipt reader: never wait behind its agent lock, replace
+//! its worker, or start a competing observer.
 use super::*;
+use crate::protocol::Request;
+use crate::serverless_client::HOSTED_BUSY;
 use crate::serverless_client::continuity::{
-    Outcome, Recovery, Warning,
+    Check, Outcome, Recovery, RecoverySlot, StoppedSubmission, UNKNOWN_TOOL_OUTCOME, UNVERIFIED,
+    Warning,
     notice::{CHECKING, IDLE, VERIFY, describe},
 };
+use anyhow::Context;
+
+type ReaderLease = tokio::sync::OwnedMutexGuard<Option<Recovery>>;
+
+pub(in crate::server) fn idle_recovery(
+    agent: &Arc<Mutex<Agent>>,
+    session: &str,
+) -> Result<ReaderLease, &'static str> {
+    let owner = agent.try_lock().map_err(|_| UNVERIFIED)?;
+    receipt_reader(&owner, session)
+}
+
+fn receipt_reader(owner: &Agent, session: &str) -> Result<ReaderLease, &'static str> {
+    if owner.session_id() != session || owner.provider_handle().name() != "serverless" {
+        return Err(UNVERIFIED);
+    }
+    let _lease = owner.claim_runtime_mutation().map_err(|_| UNVERIFIED)?;
+    // Never wait for an observer while holding the agent. A poll may be
+    // about to acquire that agent to publish its result. Between polls we
+    // can use its reader instead of competing for our own process lock.
+    if let Some(watch) = owner.hosted_watch.upgrade() {
+        let reader = watch.try_lock_owned().map_err(|_| HOSTED_BUSY)?;
+        if reader.as_ref().is_some_and(|r| r.observes(session)) {
+            return Ok(reader);
+        }
+    }
+    let recovery = super::super::run_blocking_io(|| {
+        Recovery::open(owner.session_for_history(), owner.provider_handle().name())
+    })
+    .map_err(|_| UNVERIFIED)?
+    .ok_or(UNVERIFIED)?;
+    Arc::new(RecoverySlot::new(Some(recovery)))
+        .try_lock_owned()
+        .map_err(|_| UNVERIFIED)
+}
+
+// History is sent before the deferred restore checkpoint. That save holds the
+// agent mutex but not a turn. Allow it to finish within the existing GET budget,
+// never turning a witnessed keypress into a queue behind someone else's turn.
+struct IdleWindow {
+    runtime: crate::agent::TurnObserver,
+    latest: u64,
+    deadline: tokio::time::Instant,
+}
+
+impl IdleWindow {
+    fn capture(sessions: &SessionAgents, session: &str) -> Result<Self, &'static str> {
+        let runtime = sessions.turn_observer(session).ok_or(UNVERIFIED)?;
+        let (latest, None) = runtime.snapshot() else {
+            return Err(UNVERIFIED);
+        };
+        Ok(Self {
+            runtime,
+            latest,
+            deadline: tokio::time::Instant::now() + Duration::from_secs(2),
+        })
+    }
+
+    async fn owner<'a>(
+        &self,
+        sessions: &SessionAgents,
+        session: &str,
+        agent: &'a Mutex<Agent>,
+    ) -> Result<tokio::sync::MutexGuard<'a, Agent>, &'static str> {
+        if self.runtime.snapshot() != (self.latest, None) {
+            return Err(UNVERIFIED);
+        }
+        let owner = tokio::time::timeout_at(self.deadline, agent.lock())
+            .await
+            .map_err(|_| HOSTED_BUSY)?;
+        if tokio::time::Instant::now() >= self.deadline {
+            return Err(HOSTED_BUSY);
+        }
+        let generation = self.runtime.runtime_generation();
+        if owner.session_id() != session
+            || owner.server_turn_observer().runtime_generation() != generation
+            || self.runtime.snapshot() != (self.latest, None)
+            || sessions
+                .turn_observer(session)
+                .is_none_or(|current| current.runtime_generation() != generation)
+        {
+            return Err(UNVERIFIED);
+        }
+        Ok(owner)
+    }
+}
+
+/// A pending turn can outlive either Stop or a lost stream. Keep the hosted
+/// reservation, not the agent lock, from the GET through normal admission.
+pub(in crate::server) struct PendingCheck(ReaderLease, Check, IdleWindow);
+
+impl PendingCheck {
+    pub(in crate::server) async fn prepare(
+        request: &Request,
+        processing: bool,
+        stopped: &mut Option<StoppedSubmission>,
+        session: &str,
+        agent: &Arc<Mutex<Agent>>,
+        sessions: &SessionAgents,
+    ) -> Result<Option<Box<Self>>, &'static str> {
+        let (requested, content, images) = match request {
+            Request::Message {
+                reconcile_turn,
+                no_reply: false,
+                system_reminder: None,
+                content,
+                images,
+                ..
+            } if !processing => (reconcile_turn.as_deref(), content, images),
+            Request::SoftInterrupt {
+                content, images, ..
+            } if !processing
+                && stopped.is_some()
+                && !crate::turn_cancel_registry::has_active_turn(session) =>
+            {
+                (None, content, images)
+            }
+            Request::Message {
+                reconcile_turn: Some(_),
+                ..
+            } => return Err(UNVERIFIED),
+            _ => return Ok(None),
+        };
+        if requested.is_none() && stopped.is_none() {
+            return Ok(None);
+        }
+        if (content.trim().is_empty() && images.is_empty())
+            || crate::todo::is_auto_poke_message(content)
+        {
+            return Err(UNVERIFIED);
+        }
+        let stopped = stopped.take();
+        let idle = IdleWindow::capture(sessions, session)?;
+        let reader = {
+            let owner = idle.owner(sessions, session, agent).await?;
+            receipt_reader(&owner, session)?
+        };
+        let recovery = reader.as_ref().ok_or(UNVERIFIED)?;
+        let check =
+            tokio::time::timeout_at(idle.deadline, recovery.confirm_pending(requested, stopped))
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .ok_or(UNVERIFIED)?
+                .ok_or(HOSTED_BUSY)?;
+        Ok(Some(Box::new(Self(reader, check, idle))))
+    }
+
+    /// Called under the same agent lock as claim_server_turn. Only the exact
+    /// failure releases input. The TUI reads any challenge from its local file.
+    pub(in crate::server) async fn apply<'a>(
+        self,
+        agent: &'a Mutex<Agent>,
+        sessions: &SessionAgents,
+        session: &str,
+    ) -> Result<tokio::sync::MutexGuard<'a, Agent>> {
+        let Self(mut reader, check, idle) = self;
+        let mut owner = idle
+            .owner(sessions, session, agent)
+            .await
+            .map_err(anyhow::Error::msg)?;
+        let recovery = reader.as_mut().context(UNVERIFIED)?;
+        let outcome =
+            super::super::run_blocking_io(|| owner.apply_serverless_check(recovery, check))
+                .map_err(|_| anyhow::anyhow!(UNVERIFIED))?;
+        // Only a verified terminal check reaches here. Retire the poller
+        // while still holding the agent, before claim_server_turn runs.
+        reader.take();
+        match outcome {
+            outcome if outcome.pending_failed => Ok(owner),
+            outcome if outcome.warning == Some(Warning::Unknown) => {
+                anyhow::bail!(UNKNOWN_TOOL_OUTCOME)
+            }
+            _ => anyhow::bail!(UNVERIFIED),
+        }
+    }
+}
 
 pub(in crate::server) async fn acknowledge_hosted_turn(
     agent: &Arc<Mutex<Agent>>,
@@ -21,17 +201,8 @@ pub(in crate::server) async fn acknowledge_hosted_turn(
             && crate::serverless_client::unknown_turn_code(session).as_ref() == Some(code),
         DENIED
     );
-    let mut recovery = {
-        let owner = agent.try_lock().map_err(|_| anyhow::anyhow!(DENIED))?;
-        anyhow::ensure!(owner.session_id() == session, DENIED);
-        let _lease = owner.claim_runtime_mutation()?;
-        super::super::run_blocking_io(|| {
-            Recovery::open(owner.session_for_history(), owner.provider_handle().name())
-        })
-        .ok()
-        .flatten()
-        .ok_or_else(|| anyhow::anyhow!(DENIED))?
-    };
+    let mut reader = idle_recovery(agent, session).map_err(|_| anyhow::anyhow!(DENIED))?;
+    let recovery = reader.as_mut().context(DENIED)?;
     let check = tokio::time::timeout(Duration::from_secs(8), recovery.check())
         .await
         .ok()
@@ -44,6 +215,7 @@ pub(in crate::server) async fn acknowledge_hosted_turn(
         recovery.acknowledge(owner.session_for_history(), check, code)
     })
     .map_err(|_| anyhow::anyhow!(DENIED))?;
+    reader.take();
     Ok((
         serde_json::json!({"acknowledged": true}),
         "Acknowledged. You can send a new message. Nothing was verified, undone or replayed."
@@ -53,7 +225,7 @@ pub(in crate::server) async fn acknowledge_hosted_turn(
 
 #[derive(Default)]
 pub(super) struct Reopen {
-    watch: Option<Recovery>,
+    watch: Option<Arc<RecoverySlot>>,
     notice: Option<&'static str>,
 }
 
@@ -70,10 +242,25 @@ fn notice(message: &'static str, channel: Option<String>) -> ServerEvent {
     }
 }
 
+// Only ask connected viewers to reload their own history. Never send a
+// snapshot or a local acknowledgement code over a notification channel.
+pub(in crate::server) fn recovery_notice(
+    session: &str,
+    recovery: &Recovery,
+    outcome: &Outcome,
+) -> ServerEvent {
+    let channel = (outcome.changed || outcome.warning == Some(Warning::Unknown))
+        .then(|| recovery.refresh_witness())
+        .flatten()
+        .map(|token| format!("hosted-history/{session}/{token}"))
+        .unwrap_or_else(|| format!("hosted-status/{session}"));
+    notice(describe(outcome).unwrap_or(IDLE), Some(channel))
+}
+
 impl Reopen {
     pub(super) async fn start(agent: &Arc<Mutex<Agent>>, interrupted: bool) -> Self {
-        let mut recovery = {
-            let Ok(owner) = agent.try_lock() else {
+        let (watch, mut reader) = {
+            let Ok(mut owner) = agent.try_lock() else {
                 return Self::default();
             };
             if owner.provider_handle().name() != "serverless" {
@@ -82,7 +269,18 @@ impl Reopen {
             let Ok(_lease) = owner.claim_runtime_mutation() else {
                 return Self::default();
             };
-            match super::super::run_blocking_io(|| {
+            if let Some(watch) = owner.hosted_watch.upgrade()
+                && watch.try_lock().map_or(true, |slot| {
+                    slot.as_ref()
+                        .is_some_and(|r| r.observes(owner.session_id()))
+                })
+            {
+                return Self {
+                    watch: None,
+                    notice: Some(CHECKING),
+                };
+            }
+            let recovery = match super::super::run_blocking_io(|| {
                 Recovery::open(owner.session_for_history(), owner.provider_handle().name())
             }) {
                 Ok(Some(recovery)) => recovery,
@@ -98,8 +296,13 @@ impl Reopen {
                         notice: Some(VERIFY),
                     };
                 }
-            }
+            };
+            let watch = Arc::new(RecoverySlot::new(Some(recovery)));
+            let reader = watch.clone().try_lock_owned().expect("new receipt reader");
+            owner.hosted_watch = Arc::downgrade(&watch);
+            (watch, reader)
         };
+        let recovery = reader.as_mut().expect("new receipt reader");
         // Bound bootstrap latency. Slow reads get a second chance after History
         // without holding the agent, registry or connection lock across a GET.
         let checked = tokio::time::timeout(Duration::from_secs(2), recovery.check()).await;
@@ -107,11 +310,11 @@ impl Reopen {
             Ok(Ok(check)) => {
                 let Ok(mut owner) = agent.try_lock() else {
                     return Self {
-                        watch: Some(recovery),
+                        watch: Some(watch),
                         notice: Some(VERIFY),
                     };
                 };
-                super::super::run_blocking_io(|| owner.apply_serverless_check(&mut recovery, check))
+                super::super::run_blocking_io(|| owner.apply_serverless_check(recovery, check))
             }
             Ok(Err(ref error)) if !Recovery::transient(error) => {
                 return Self {
@@ -121,14 +324,14 @@ impl Reopen {
             }
             _ => {
                 return Self {
-                    watch: Some(recovery),
+                    watch: Some(watch),
                     notice: Some(CHECKING),
                 };
             }
         };
         match outcome {
             Ok(outcome) => Self {
-                watch: outcome.active.then_some(recovery),
+                watch: outcome.active.then_some(watch),
                 notice: describe(&outcome),
             },
             Err(_) => Self {
@@ -149,7 +352,7 @@ impl Reopen {
         if let Some(text) = self.notice {
             let _ = sender.send(notice(text, Some(format!("hosted-status/{session}"))));
         }
-        let Some(mut recovery) = self.watch else {
+        let Some(watch) = self.watch else {
             return;
         };
         let session = session.to_owned();
@@ -183,6 +386,12 @@ impl Reopen {
                 {
                     return;
                 }
+                let Ok(mut reader) = watch.try_lock() else {
+                    continue;
+                };
+                let Some(recovery) = reader.as_mut() else {
+                    return;
+                };
                 let result = tokio::time::timeout(Duration::from_secs(10), recovery.check()).await;
                 let Some(owner) = agent.upgrade() else { return };
                 if !registry
@@ -198,7 +407,7 @@ impl Reopen {
                         misses = 0;
                         let mut owner = owner.lock().await;
                         super::super::run_blocking_io(|| {
-                            owner.apply_serverless_check(&mut recovery, check)
+                            owner.apply_serverless_check(recovery, check)
                         })
                     }
                     Ok(Err(error)) if !Recovery::transient(&error) => Err(error),
@@ -213,15 +422,12 @@ impl Reopen {
                     ..Default::default()
                 });
                 if outcome.changed || !outcome.active {
-                    // Only ask connected viewers to reload their own history.
-                    // Never send a late snapshot on a now-unrelated socket.
-                    let channel = (outcome.changed || outcome.warning == Some(Warning::Unknown))
-                        .then(|| recovery.refresh_witness())
-                        .flatten()
-                        .map(|token| format!("hosted-history/{session}/{token}"));
-                    let text = describe(&outcome).unwrap_or(IDLE);
-                    let channel = channel.or_else(|| Some(format!("hosted-status/{session}")));
-                    fanout_live_client_event(&members, &session, notice(text, channel)).await;
+                    let event = recovery_notice(&session, recovery, &outcome);
+                    if !outcome.active {
+                        reader.take();
+                    }
+                    drop(reader);
+                    fanout_live_client_event(&members, &session, event).await;
                 }
                 if !outcome.active {
                     return;

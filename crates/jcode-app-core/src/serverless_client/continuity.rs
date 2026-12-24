@@ -9,15 +9,22 @@ use crate::session::Session;
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+mod interleaves;
 pub(crate) mod notice;
 mod reopen;
 #[cfg(test)]
 pub(crate) mod tests;
-pub(crate) use reopen::{Check, Outcome, Recovery, Warning};
+pub(crate) use reopen::{Check, Outcome, Recovery, StoppedSubmission, Warning};
 
-pub(super) const UNVERIFIED: &str = "hosted turn outcome unknown: Could not verify this session's last serverless turn. Reopen the original chat before sending another message. Nothing was resent.";
+/// Sharing the *reader*, not a second file descriptor, serializes the
+/// periodic observer with a fresh witnessed check. Empty once settled.
+pub(crate) type RecoverySlot = tokio::sync::Mutex<Option<Recovery>>;
+
+pub const UNVERIFIED: &str = "hosted turn outcome unknown: Could not verify this session's last serverless turn. Reopen the original chat before sending another message. Nothing was resent.";
+pub const UNKNOWN_TOOL_OUTCOME: &str = "hosted turn outcome unknown: tool outcome unknown: The hosted turn stopped without a tool result. Check its effects in the original workspace before continuing.";
 const REVISION: &str = "X-Jcode-Continuity-Revision";
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -263,6 +270,16 @@ pub fn verified_history_refresh(session: &str, witness: &str) -> bool {
         })
 }
 
+/// The desktop has no grant. It can name the pending turn it saw when the
+/// user pressed Enter, but only the owning daemon can verify the outcome.
+pub fn pending_turn_id(session: &str) -> Option<String> {
+    let cursor = local_cursor(session)?;
+    match cursor.fence {
+        None | Some(Fence::Waiting) => Some(cursor.pending?.turn_id),
+        _ => None,
+    }
+}
+
 pub fn unknown_turn_code(session: &str) -> Option<String> {
     let Fence::Unknown { code, .. } = local_cursor(session)?.fence? else {
         return None;
@@ -291,6 +308,25 @@ pub(super) struct LocalInput {
     before: Cursor,
     owner: in_flight::Guard,
     received: Mutex<Option<Received>>,
+    interleaves: Mutex<Option<interleaves::Receipts>>,
+}
+
+/// The HTTP driver can outlive the future awaiting its response. Only one
+/// side may claim the body: the transport, or the caller abandoning the POST.
+/// Once the transport wins, even a missing checkpoint is not proof of safety.
+#[must_use]
+pub(super) struct PendingBody<'a> {
+    input: &'a LocalInput,
+    turn: &'a str,
+    available: Arc<AtomicBool>,
+}
+
+impl Drop for PendingBody<'_> {
+    fn drop(&mut self) {
+        if self.available.swap(false, Ordering::AcqRel) {
+            self.input.rejected(self.turn, false);
+        }
+    }
 }
 
 struct Received {
@@ -318,7 +354,8 @@ impl Tracking {
             message: message.id.clone(),
             before,
             received: Mutex::default(),
-            owner: permit.owner.duplicate().context(UNVERIFIED)?,
+            interleaves: Mutex::default(),
+            owner: permit.owner.clone(),
         }))))
     }
 
@@ -402,8 +439,8 @@ impl Tracking {
 }
 
 impl LocalInput {
-    pub(super) fn owner(&self) -> Result<in_flight::Guard> {
-        self.owner.duplicate().context(UNVERIFIED)
+    pub(super) fn owner(&self) -> in_flight::Guard {
+        self.owner.clone()
     }
 
     fn pending(&self, turn: &str) -> bool {
@@ -438,7 +475,37 @@ impl LocalInput {
         Ok(())
     }
 
-    pub(super) fn submit(
+    pub(super) fn submit<'a>(
+        &'a self,
+        post: reqwest::RequestBuilder,
+        turn: &'a str,
+        request: &impl Serialize,
+    ) -> Result<(reqwest::RequestBuilder, PendingBody<'a>)> {
+        // Keep the normal fixed-length JSON wire format. Do not hand reqwest
+        // a reusable buffer: Stop during DNS/TCP/TLS must be able to revoke it.
+        let bytes = serde_json::to_vec(request)?;
+        let length = bytes.len();
+        let post = self.record_submission(post, turn)?;
+        let available = Arc::new(AtomicBool::new(true));
+        let guard = PendingBody {
+            input: self,
+            turn,
+            available: available.clone(),
+        };
+        let body = reqwest::Body::wrap_stream(futures::stream::once(async move {
+            if !available.swap(false, Ordering::AcqRel) {
+                return Err(std::io::Error::from(std::io::ErrorKind::Interrupted));
+            }
+            Ok(bytes)
+        }));
+        let post = post
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .header(reqwest::header::CONTENT_LENGTH, length)
+            .body(body);
+        Ok((post, guard))
+    }
+
+    fn record_submission(
         &self,
         post: reqwest::RequestBuilder,
         turn_id: &str,
@@ -447,6 +514,8 @@ impl LocalInput {
         cursor
             .save(&self.session)
             .map_err(|_| anyhow::anyhow!(UNVERIFIED))?;
+        *self.interleaves.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some(interleaves::Receipts::new(turn_id));
         Ok(match cursor.head {
             Some(head) => post.header(REVISION, head.turn_id),
             None => post,

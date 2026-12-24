@@ -1,6 +1,6 @@
 //! Redaction, recovery guidance and terminal markers for hosted turn failures.
 use super::{HOSTED_NO_REPLAY, VaultRouteError};
-use jcode_provider_core::recovery::HOSTED_UNKNOWN;
+use jcode_provider_core::recovery::{HOSTED_UNKNOWN, TurnStop};
 
 /// Match the worker's terminal Claude refresh result, not an upstream body
 /// quoting it. Expiry checks and forced renewals wrap the same result.
@@ -59,9 +59,7 @@ pub(super) fn login_conflict(lower: &str) -> Option<&'static str> {
         .trim_start();
     // Committed vault conflicts retain their exact wire messages.
     if !committed && lower.eq_ignore_ascii_case(VaultRouteError::PoolUnavailable.message()) {
-        return Some(
-            "None of the accounts enabled for automatic switching are available. Check /account for usage and reset times, or select an account with /model.",
-        );
+        return Some(jcode_provider_core::recovery::HOSTED_POOL_UNAVAILABLE);
     }
     if lower.starts_with("anthropic api error (403 forbidden): ")
         && lower.contains("oauth authentication is currently not allowed")
@@ -76,7 +74,7 @@ pub(super) fn login_conflict(lower: &str) -> Option<&'static str> {
         return Some(if lower.contains("api keys are not supported") {
             "A platform API key cannot sign in to ChatGPT. Update Jcode and use /login to select ChatGPT or explicitly choose the separately billed OpenAI API key option."
         } else {
-            "The provider rejected this login and Jcode could not refresh it. Sign in again with /login, or choose another account with /model."
+            jcode_provider_core::recovery::HOSTED_LOGIN_REJECTED
         });
     }
     if worker_binding_conflict(lower) {
@@ -86,16 +84,6 @@ pub(super) fn login_conflict(lower: &str) -> Option<&'static str> {
             "The connection to the device running this model is no longer active. Reconnect that device and check /model. If this recurs, update Jcode on that device."
         });
     }
-    // Older workers return the complete upstream envelope. Match the code,
-    // not a prose quotation, and never change provider on the user's behalf.
-    if let Some(raw) = lower.strip_prefix("copilot api error (http 400 bad request): ")
-        && let Ok(envelope) = serde_json::from_str::<serde_json::Value>(raw)
-        && envelope["error"]["code"] == "model_deprecated"
-    {
-        return Some(
-            "GitHub Copilot retired this model. Run /refresh-model-list and choose an available Copilot model with /model. Update Jcode if it keeps selecting the retired default.",
-        );
-    }
     if lower
         .starts_with("this client is no longer supported for gemini code assist for individuals")
     {
@@ -104,9 +92,7 @@ pub(super) fn login_conflict(lower: &str) -> Option<&'static str> {
         );
     }
     if !committed && lower == "selected serverless account is cooling down" {
-        return Some(
-            "The selected serverless account is cooling down. Check /account for limits and reset times, or choose another login with /model.",
-        );
+        return Some(jcode_provider_core::recovery::HOSTED_ACCOUNT_COOLDOWN);
     }
     if lower.starts_with("auth proxy routing unavailable (403") {
         return Some(
@@ -146,8 +132,11 @@ pub(super) fn client_error_body(detail: &str) -> String {
     // Promote it before redaction so older clients also see the wire marker.
     if let Some(stop) = jcode_provider_core::recovery::turn_stop(detail) {
         let marker = stop.marker();
-        let summary = if detail.contains("[jcode-provider-failover]") {
-            // A suppressed consent envelope is not safe to display as prose.
+        let summary = if detail.contains("[jcode-provider-failover]")
+            || (stop != TurnStop::CommittedWork
+                && super::worker_rejection::contains_legacy_diagnostic(detail))
+        {
+            // Never display a suppressed consent envelope or raw worker report.
             marker.to_owned()
         } else if detail.starts_with(marker) {
             sanitized_error_detail(detail)
@@ -184,25 +173,46 @@ fn sanitized_error_detail(detail: &str) -> String {
             .strip_prefix(HOSTED_UNKNOWN)
             .unwrap_or(cause)
             .trim_start();
-        if matches!(
-            cause,
-            "inference worker disconnected or silent: execution worker disconnected"
-                | "inference worker disconnected or silent: worker reply deadline expired"
-        ) {
+        let cause = cause
+            .strip_prefix("worker failed after dispatch: hosted turn outcome unknown: ")
+            .unwrap_or(cause);
+        // Request::recv retains Tokio's Elapsed source. Recognize its exact
+        // chain as well as the older context-only diagnostic.
+        let reason = match cause {
+            "inference worker disconnected or silent: execution worker disconnected" => {
+                Some("The device running the model stopped responding.")
+            }
+            "inference worker disconnected or silent: worker reply deadline expired"
+            | "inference worker disconnected or silent: worker reply deadline expired: deadline has elapsed" => {
+                Some("The device running the model stopped responding (reply deadline expired).")
+            }
+            _ => None,
+        };
+        if let Some(reason) = reason {
             return format!(
-                "{HOSTED_UNKNOWN} The device running the model stopped responding. Reconnect it and check the conversation and workspace before resending. The request may have run."
+                "{HOSTED_UNKNOWN} {reason} Reconnect it and check the conversation and workspace before resending. The request may have run."
             );
         }
     }
     let stop = jcode_provider_core::recovery::turn_stop(detail);
-    let cause = stop
-        .and_then(|s| detail.strip_prefix(s.marker()))
-        .unwrap_or(detail)
-        .trim_start();
-    if let Some(reason) = super::worker_rejection::fallback(cause)
+    // A reverse worker and the gateway can both mark the same completed work.
+    // Remove only copies of the winning marker when looking for a safe cause.
+    let mut cause = detail.trim_start();
+    if let Some(stop) = stop {
+        while let Some(rest) = cause.strip_prefix(stop.marker()) {
+            cause = rest.trim_start();
+        }
+    }
+    let reason = super::worker_rejection::fallback(cause)
         .map(|(_, reason)| reason)
-        .or_else(|| login_conflict(&detail.to_ascii_lowercase()).map(str::to_owned))
-    {
+        .or_else(|| login_conflict(&detail.to_ascii_lowercase()).map(str::to_owned));
+    let advice = reason.as_deref().unwrap_or(cause);
+    if stop == Some(TurnStop::CommittedWork) && super::worker_rejection::needs_work_review(advice) {
+        return format!(
+            "{HOSTED_NO_REPLAY} Check the conversation and workspace for completed work before continuing. {advice}"
+        );
+    }
+    if let Some(reason) = reason {
         return match stop {
             Some(stop) => format!("{} {reason}", stop.marker()),
             None => reason,

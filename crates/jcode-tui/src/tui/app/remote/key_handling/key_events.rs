@@ -5,6 +5,9 @@ pub(in crate::tui::app) async fn handle_remote_key_event(
     event: KeyEvent,
     remote: &mut RemoteConnection,
 ) -> Result<()> {
+    if ignore_hosted_enter_repeat(app, &event) {
+        return Ok(());
+    }
     handle_key_with_origin(
         app,
         event.code,
@@ -823,7 +826,7 @@ async fn handle_key_with_origin(
             app.autocomplete();
         }
         KeyCode::Enter => {
-            submit_remote_enter_input(app, remote).await?;
+            submit_remote_enter_input(app, remote, terminal_enter).await?;
         }
         KeyCode::Up | KeyCode::PageUp => {
             let inc = if code == KeyCode::PageUp { 10 } else { 1 };

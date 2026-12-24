@@ -49,6 +49,23 @@ selected for workspace tools. A transient failure of the reverse device
 connection does not block an enrolled text chat if the gateway and account
 are reachable. Voice, video and worker inference still require their device.
 
+#### Follow up during an active native reply
+
+An active continuity snapshot is not a writable inbox. A phone must check
+the same tenant, session, provider, prior revision and active turn again,
+then read `GET /v1/sessions/<session>/turns/<turn>/progress` before sending
+text to that turn's `POST .../interleave`. Mark both with
+`X-Jcode-Continuity-View: mobile`. The grant authenticates the tenant, not
+the view header. Reading needs only a hosted account grant. Writing needs
+the original provider and one user message with a fresh client UUID. Don't
+send an account bearer, a replacement turn ID or client history.
+
+The mobile progress response is uncached and includes only a sequence and
+user injection IDs. Only an `interleaved` event for `display_role: user`
+with that client ID proves delivery. A 202 means queued. If the reply ends
+or the connection disappears first, keep the draft for explicit review.
+Never use `/result`, retry a POST, or open another turn to resolve it.
+
 #### Reducing a hosted request
 
 Tool definitions count toward a provider's input allowance even on the first
@@ -573,6 +590,21 @@ and numbered slots (`anthropic#2`, `anthropic#3`, etc.), not `openai`. A grant
 for `anthropic#2` covers only that slot. The proxy returns **403** for a
 provider mismatch and **404** for a missing slot within scope.
 
+The 24-hour fixed grant lifetime is not a turn limit. During metered execution
+the gateway issues a five-minute grant for the same tenant and authenticated
+provider or slot before each routing, credential or refresh request. Stop or
+completion ends this access, including for provider forks. A separately metered
+swarm worker gets one fixed grant. Its one-hour deadline starts when the gateway
+stages that grant, so setup and scheduling delays reduce the remaining runtime.
+A worker that misses the deadline never starts. This does not extend client
+grants or retry denials, refresh POSTs or inference.
+
+Boot recovery only dispatches an unclaimed queue entry if its verified grant
+scope exactly matches its requested provider, including any slot. The gateway
+checks that proof again under the session lease. A request alone cannot
+authorize even a fixed proxy grant. Legacy entries without proof stay readable
+and untouched, and mismatched submissions are never queued for replay.
+
 When `/model` changes providers, the native client uses a cached grant for the
 new provider or requests one through a read-only exchange without uploading
 logins. If an older client reuses the previous provider's grant, update the
@@ -657,8 +689,13 @@ end of a complete tool round, a draining gateway saves the typed session in its
 tenant directory and returns a one-use receipt instead of a partial answer.
 The client reconnects the same execution environment and posts the same turn
 ID, byte-identical request body and grant to `/v1/sessions/<id>/resume`. The
-gateway checks the receipt and original body digest under an exclusive
-per-session file lock. It runs the saved request, not a reinterpretation of
+gateway checks the receipt, original body digest and exact authenticated
+provider (including any `#slot`) under an exclusive per-session file lock.
+A different scope returns **409** without consuming the receipt, so the
+original scope can still resume. Receipts predating the scope check use a
+fixed proxy grant without renewal, even after another handoff.
+
+The gateway runs the saved request, not a reinterpretation of
 the client's options by the new generation. Legacy receipts can omit the
 feedback and rate-limit retry opt-ins. Those options stay off if the original
 gateway did not record them. The gateway restores the tool results without
@@ -684,15 +721,30 @@ exactly-once crash recovery.
 `X-Jcode-Turn-Result: v1` on a streaming response permits read-only recovery
 on transport failure, early EOF, or 60 seconds without a complete line (the
 gateway normally sends a heartbeat every 15 seconds). The client uses the
-original grant to GET `/v1/sessions/<session>/turns/<turn>/result`. While
+original tenant and provider to GET `/v1/sessions/<session>/turns/<turn>/result`.
+It may renew an expired grant without uploading credentials or changing routes. While
 offline it waits for connectivity without spending the online retry budget.
 It also rechecks the gateway every 20 seconds in case public probes are
 blocked. Stop interrupts the wait.
 
-A 202 carries cumulative live progress. If the original execution connection
-closed, the client can reconnect the same device for subsequent tools, but
-only with the original session, workspace generation, gateway and grant. It
-never redispatches a tool whose outcome is unknown.
+A 202 carries cumulative live progress by default. On a lost stream, a native
+relay can request `X-Jcode-Progress-From: <event-count>:<text-bytes>` on
+`/result`. Count only complete SSE frames for the current leg, using UTF-8
+byte offsets. Only a 202 with a single exact echo of this header contains
+the unread suffix. The worker map and other display state are still complete.
+Old owners and invalid or ambiguous offsets return the full snapshot without
+an echo. Never add that prefix twice or carry offsets across a handoff.
+
+When only the reverse worker disconnects, use `/progress` with
+`X-Jcode-Progress-From: probe` instead. This returns the sequence and, when
+work was observed, `committed: true`, without replaying accumulated events.
+The probe neither replaces the original streaming response nor suppresses a
+handoff. A legacy full snapshot is also valid evidence, not new UI events.
+
+If the original execution connection closed, the client can reconnect the
+same device for subsequent tools, but only with the original session,
+workspace generation, gateway and grant scope. It never redispatches a tool
+whose outcome is unknown.
 A 200 returns the latest committed answer and served account only
 when the session and turn IDs match. A missing or superseded result, an
 expired grant, or an unsupported gateway leaves the outcome unknown. This
@@ -799,6 +851,49 @@ place. The tool rechecks the route and never restarts the old gateway. Install t
 updated retirement script alongside it so the retirement timer shares the
 cutover lock and skips a rollout in progress.
 
+During a roll, the session lease is shared but live progress and the reverse
+worker belong to the executing process. On Linux, cooperating generations
+with the same dedicated service UID, network namespace and tenant volume
+can pass an already authenticated connection to that exact turn. This uses
+an abstract Unix socket and descriptor passing, not a public redirect. Keep
+`AF_UNIX` and `SCM_RIGHTS` available. No prompt, grant, or client-chosen
+destination is forwarded. The route disappears with its executor.
+
+Use authenticated `GET /v1/sessions/<session>/turns/<turn>/progress` for a
+passive check. `/result` is for a lost response stream: polling it can disable
+that stream's cooperative handoff. Only a reconnecting worker sends the
+original `X-Jcode-Turn-Id` on `/worker`. The owner checks the submitting
+worker's identity, device, workdir and capabilities, and refuses to replace
+a connected worker. A missing route (including a pre-upgrade owner) is not
+proof that a tool failed. Never resubmit a turn to recover its connection.
+
+A forwarded read that races completion receives a retryable error, never a
+worker rejection or a partial terminal receipt. Retry only the read. Explicit
+Stop targets the exact live registration. For older owners, the front uses the
+same verified private listener and session lease checks as Mobile, with an
+empty, single-hop cancellation request. An unconfirmed Stop is not proof
+that a running tool stopped. Already dispatched tools may have completed.
+
+A resumed native UUID stays visible during execution under its lease, but
+has no queue identity or grant for boot dispatch. A missing injection event
+at the desktop is not a rejected input, even if the daemon ACKed it. Check
+held drafts with Ctrl+S in an empty composer before sending anything new.
+
+To let Mobile reach an existing turn across a cutover, install the new
+roll helper **before** the first upgraded gateway. On Linux it rebuilds
+`JCODE_SERVERLESS_PHONE_PEERS` from running, verified private generations
+(PID, process start, loopback port, listener descriptor and socket inode).
+Don't copy old pins or configure client addresses. This route requires a
+loopback gateway with recovery off, shared tenant storage and read access
+to the peer's `/proc/<pid>/{stat,fd,fdinfo}`. Unverified peers are omitted.
+
+Only the exact exclusive session lock holder is eligible. Its identity and
+lock are checked again after connecting and before any grant or input is
+sent. This is a single local hop using the existing tenant grant. Old
+owners can finish without upgrades. The front filters their progress
+responses too. A missing pin, lock or executor leaves the draft on the
+phone. This route never attaches a worker or recovers an abandoned turn.
+
 Failed checks before exposure remove the candidate. After exposure, rollback
 first undrains the old port if necessary, verifies health, disables only the
 new switch and verifies the original route. Both processes stay up for their
@@ -811,6 +906,61 @@ until its connections and turns have finished.
 
 Offline test: `python3 -B scripts/serverless/test_roll.py` uses temporary
 units and simulated processes, HTTP responses, systemd and firewall rules.
+
+### Verify the turn, not just the listener
+
+Before approving a gateway, run this on the build host with the exact binary
+that will be checksummed and staged:
+
+```sh
+python3 -B scripts/serverless_inference_canary.py /path/to/candidate/jcode
+```
+
+The isolated CLI, reverse worker and gateway must
+return a real file receipt and a search result from the restored conversation,
+with nonzero active history. A final HTTP 200 alone can hide a broken tool.
+The fixture also checks that attaching an already bound worker does not try to
+switch models. It does not exercise real provider credentials or account limits.
+
+After the public checks, count terminal receipts on **one** generation. Run
+the following on the gateway host with a reviewed copy of the script. Set
+`unit` to the actual gateway service, not the switch, and `since` and `until`
+to UTC timestamps. Repeat for the previous unit separately during drain.
+
+```bash
+set -o pipefail
+journalctl --no-pager -q -u "$unit" --since "$since" --until "$until" -o cat |
+  python3 -I scripts/serverless/turn_outcomes.py
+```
+
+The report emits fixed categories and counts only. Empty or malformed windows
+return nonzero. `--ledger` accepts raw `gateway-turn-log` JSON lines instead.
+Those files mix generations and stop appending at the per-session size cap.
+Never add journal and ledger counts together. A turn that is still running
+has no terminal receipt. Compare like traffic and client versions over a full
+cycle of the affected job, not the first few minutes after a switch.
+
+* Keep explicit cancellations, rejected logins, usage limits and unresolved
+  execution separate. A 409 is not a cause. Do not repeat an uncertain tool,
+  script or inference to test whether it ran. Verify original receipts first.
+* `unknown_tool_worker_promotion` means the **device** moved a command into
+  its background manager. The gateway received a handoff, not an exit. Check
+  that original device for the result. Neither a longer gateway reply deadline
+  nor polling a new gateway task can recover a device-only job. For future
+  long commands request `run_in_background: true` at dispatch so the gateway
+  owns the waiter. A device timeout can still prevent a final receipt.
+* `organization_policy` is an explicit Claude OAuth denial. Repeating token
+  renewal is not a fix. Use an authorized login or contact the administrator.
+* A worker disconnect near a proxy cancellation is a correlation. To attribute
+  it, record the executor generation, delivery phase and disconnect reason on
+  the same operation. Do not log headers, prompts, tool inputs or raw errors.
+* Compare upstream rejections per inference round separately from failed
+  turns. Count accepted repairs by reason on the exact turn and route. Two
+  adjacent requests, even for the same model, need not be a retry pair.
+* Roll out matching native clients to test idle shutdown, worker-side command
+  handling and scheduled review suppression. A new gateway does not upgrade a
+  connected client. The first denied review should remain visible. Verify that
+  manual prompts, a changed login or another task can still run immediately.
 
 ### Protect the proxy and check for a lost route
 

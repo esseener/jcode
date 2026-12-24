@@ -86,12 +86,21 @@ pub struct TurnCheckpoint {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) continuity: Option<super::continuity::Seal>,
     pub updated_at_unix_s: u64,
+    /// Replay fence only. An attempt need not have committed a reply, and
+    /// its identity never authorizes recovery or continuation.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) recent_attempt_ids: Vec<String>,
+    /// Verified provider/slot, not a bearer token. Older queues without this
+    /// proof remain readable but cannot authorize even a fixed proxy grant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) grant_provider: Option<String>,
 }
 
 impl TurnCheckpoint {
     pub(super) fn can_dispatch(&self) -> bool {
         self.in_flight
             && self.provider != "worker"
+            && self.grant_provider.as_deref() == Some(self.provider.as_str())
             && self.context.as_ref().is_none_or(|c| {
                 c.inference_binding.is_none() && !c.worker_owns_loop && !c.worker_handles_tools
             })
@@ -332,6 +341,8 @@ fn sample_host_resources(
 }
 
 pub(super) struct GatewayMetrics {
+    #[cfg(target_os = "linux")]
+    pub(super) phone_peers: continuity::phone::Peers,
     pub(super) hardware: super::hardware::Hardware,
     pub(super) idle: super::idle::Policy,
     pub(super) started_at: Instant,
@@ -350,6 +361,7 @@ pub(super) struct GatewayMetrics {
     onboarding_cache: super::onboarding::OnboardingCache,
     disk_cache: super::disk::DiskCache,
     active_workers: Vec<(u64, WorkerSnapshot)>,
+    pub(super) worker_links: HashMap<u64, Arc<worker::Binding>>,
     closed_sessions: Vec<ClosedSessionSnapshot>,
     pub(super) recent_turns: VecDeque<TurnSnapshot>,
     pub(super) tenant_turn_window: HashMap<String, VecDeque<Instant>>,
@@ -363,6 +375,8 @@ impl GatewayMetrics {
         let mut session_usage = super::session_usage::UsageRecords::load(&storage_root);
         session_usage.backfill(&storage_root, &stored);
         Self {
+            #[cfg(target_os = "linux")]
+            phone_peers: Default::default(),
             hardware: Default::default(),
             idle: Default::default(),
             started_at: Instant::now(),
@@ -381,6 +395,7 @@ impl GatewayMetrics {
             onboarding_cache: Default::default(),
             disk_cache: Default::default(),
             active_workers: Vec::new(),
+            worker_links: HashMap::new(),
             closed_sessions: Self::load_closed(&storage_root, stored),
             recent_turns: VecDeque::with_capacity(64),
             tenant_turn_window: HashMap::new(),

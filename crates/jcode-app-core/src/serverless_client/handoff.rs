@@ -154,7 +154,7 @@ pub(super) async fn submit(
     // Claim the session before a second daemon can attach a competing worker.
     let local = native.and_then(|n| n.local_input);
     let mut owner = match local {
-        Some(input) => Some(input.owner()?),
+        Some(input) => Some(input.owner()),
         None => in_flight::enter(gateway_url, session_id)?,
     };
     if let Some(input) = local {
@@ -214,6 +214,7 @@ pub(super) async fn submit(
         turn_id: &turn_id,
         request,
         native,
+        revision_supported,
         progress_mode,
         cancel,
         vault_sync: Default::default(),
@@ -285,6 +286,7 @@ struct Submission<'a> {
     turn_id: &'a str,
     request: TurnRequest,
     native: Option<&'a NativeTurn<'a>>,
+    revision_supported: bool,
     progress_mode: conversation::ProgressMode,
     cancel: cancellation::Registration,
     vault_sync: std::sync::OnceLock<()>,
@@ -353,7 +355,13 @@ enum Rejection {
 
 // Inspect the actual terminal frame, not an error chain that may quote one.
 // In particular, a generic 409 can be a tool with an unknown outcome.
-fn rejection(status: StatusCode, body: &str, observed: bool) -> Option<Rejection> {
+fn rejection(
+    status: StatusCode,
+    body: &str,
+    observed: bool,
+    native_vault: bool,
+) -> Option<Rejection> {
+    use jcode_provider_core::recovery::{HOSTED_ACCOUNT_COOLDOWN, HOSTED_POOL_UNAVAILABLE};
     if !status.is_client_error()
         || observed
         || body.trim().is_empty()
@@ -364,6 +372,17 @@ fn rejection(status: StatusCode, body: &str, observed: bool) -> Option<Rejection
     match status.as_u16() {
         400 | 401 | 402 | 403 | 404 | 413 | 422 | 429 => Some(Rejection::BeforeWork),
         409 if routing_consent::from_response(body).is_some() => Some(Rejection::BeforeWork),
+        // Current gateways translate the two pre-inference vault refusals
+        // below into /account guidance. Only an exact native terminal can
+        // retire the pending witness. Never match an upstream login error.
+        409 if native_vault
+            && matches!(
+                body.strip_prefix("turn execution or persistence failed: "),
+                Some(HOSTED_ACCOUNT_COOLDOWN | HOSTED_POOL_UNAVAILABLE)
+            ) =>
+        {
+            Some(Rejection::BeforeWork)
+        }
         409 => match body.trim() {
             STALE_REVISION
             | "session already has an active turn"
@@ -387,10 +406,10 @@ fn rejection(status: StatusCode, body: &str, observed: bool) -> Option<Rejection
 fn only_explicit_pre_work_refusals_can_retire_the_pending_identity() {
     for body in [STALE_REVISION, "session already has an active turn"] {
         assert_eq!(
-            rejection(StatusCode::CONFLICT, body, false),
+            rejection(StatusCode::CONFLICT, body, false, false),
             Some(Rejection::SyncRequired)
         );
-        assert_eq!(rejection(StatusCode::CONFLICT, body, true), None);
+        assert_eq!(rejection(StatusCode::CONFLICT, body, true, false), None);
     }
     let consent = jcode_provider_core::ProviderFailoverPrompt {
         from_provider: "anthropic".into(),
@@ -404,10 +423,10 @@ fn only_explicit_pre_work_refusals_can_retire_the_pending_identity() {
     }
     .to_error_message();
     assert_eq!(
-        rejection(StatusCode::CONFLICT, &consent, false),
+        rejection(StatusCode::CONFLICT, &consent, false, false),
         Some(Rejection::BeforeWork)
     );
-    assert_eq!(rejection(StatusCode::CONFLICT, &consent, true), None);
+    assert_eq!(rejection(StatusCode::CONFLICT, &consent, true, false), None);
     for (status, body) in [
         (StatusCode::CONFLICT, "session state unavailable"),
         (
@@ -421,7 +440,7 @@ fn only_explicit_pre_work_refusals_can_retire_the_pending_identity() {
         (StatusCode::BAD_GATEWAY, "failed"),
         (StatusCode::BAD_REQUEST, ""),
     ] {
-        assert_eq!(rejection(status, body, false), None);
+        assert_eq!(rejection(status, body, false, false), None);
     }
 }
 
@@ -526,11 +545,14 @@ impl Submission<'_> {
                 .is_none_or(|native| native.execution.generation() == native.generation),
             "execution workspace changed before turn submission"
         );
+        let _pending_body;
         if let Some(input) = initial.and_then(|native| native.local_input) {
-            post = input.submit(post, self.turn_id)?;
+            (post, _pending_body) = input.submit(post, self.turn_id, &self.request)?;
+        } else {
+            post = post.json(&self.request);
         }
         // Interleaves must outlive the POST headers, including the SSE body.
-        let response = self.receive(&client, post, &url, resume.is_some());
+        let response = self.receive(&client, post, &url, kind);
         tokio::pin!(response);
         if let Some(fwd) = self.native.and_then(|turn| turn.interleaves) {
             tokio::select! {
@@ -547,14 +569,22 @@ impl Submission<'_> {
         client: &reqwest::Client,
         post: reqwest::RequestBuilder,
         url: &str,
-        resumed: bool,
+        kind: PostKind,
     ) -> Result<TurnOutcome> {
+        let resumed = kind == PostKind::Resume;
+        // Capture the original device before sending. A sandbox-only turn
+        // never acquires a worker merely because it has a live stream.
+        let mut repair = if kind == PostKind::WithoutDevice {
+            None
+        } else {
+            self.worker_repair()
+        };
         let progress = self.native.map(|turn| turn.progress);
         let local = self.native.and_then(|n| n.local_input).filter(|_| !resumed);
         // A receipt is issued only after a completed tool round. Its work
         // predates this leg's progress frames and must not be replayed.
         let mut observed = resumed;
-        let send = post.json(&self.request).send();
+        let send = post.send();
         tokio::pin!(send);
         // Streaming gateways send headers before executing the turn. Don't
         // open a competing connection just to abandon it as headers arrive.
@@ -579,9 +609,7 @@ impl Submission<'_> {
         }
         .map_err(|error| {
             if !observed && (error.is_connect() || error.is_builder()) {
-                if let Some(input) = local {
-                    input.rejected(self.turn_id, false);
-                }
+                // The pending body guard handles a pre-delivery failure.
                 anyhow::Error::new(error).context(format!("failed to connect to {url}"))
             } else {
                 anyhow::Error::new(error)
@@ -589,12 +617,14 @@ impl Submission<'_> {
             }
         })?;
         let status = resp.status();
-        let (status, body) = if status == StatusCode::OK
-            && let Some(value) = resp.headers().get(reqwest::header::CONTENT_TYPE)
-            && let Ok(content_type) = value.to_str()
-            && let Some(mime) = content_type.split(';').next()
-            && mime.trim().eq_ignore_ascii_case("text/event-stream")
-        {
+        let streamed = status == StatusCode::OK
+            && resp
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.split(';').next())
+                .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("text/event-stream"));
+        let (status, body) = if streamed {
             let can_lookup = resp
                 .headers()
                 .get("x-jcode-turn-result")
@@ -603,18 +633,39 @@ impl Submission<'_> {
                 .bytes_stream()
                 .map_err(io::Error::other)
                 .into_async_read();
-            match read_turn_events(
+            let mut offset = ProgressOffset::default();
+            let events = read_turn_events(
                 body,
                 progress,
                 &mut observed,
+                &mut offset,
                 self.sync_missing_route(),
                 can_lookup,
-            )
-            .await
-            {
+            );
+            // The SSE is authoritative. Dropping the watcher also cancels
+            // any in-progress check or upgrade before a handoff or lookup.
+            let result = if let Some(watcher) = &mut repair {
+                let watch = watcher.watch(self, client);
+                tokio::pin!(events, watch);
+                let mut watching = true;
+                loop {
+                    tokio::select! {
+                        biased;
+                        _ = self.cancel.stopped() => anyhow::bail!(jcode_provider_core::recovery::CANCELLED),
+                        end = &mut events => break end,
+                        _ = &mut watch, if watching => watching = false,
+                    }
+                }
+            } else {
+                events.await
+            };
+            // A read-only probe can overtake SSE frames. Never relay its
+            // contents twice or mistake a late rejection for pre-work failure.
+            observed |= repair.as_ref().is_some_and(|r| r.observed_work);
+            match result {
                 Ok(end) => end,
                 Err(error) if can_lookup && error.is::<std::io::Error>() => {
-                    return self.lookup_result(client, progress).await;
+                    return self.lookup_result(client, progress, repair, offset).await;
                 }
                 Err(error) => return Err(error),
             }
@@ -629,7 +680,17 @@ impl Submission<'_> {
                 .context("hosted turn outcome unknown: invalid turn response encoding")?;
             (status, body.to_owned())
         };
-        let refused = rejection(status, &body, observed);
+        let native_vault = streamed
+            && self.revision_supported
+            && kind == PostKind::Initial
+            && local.is_some()
+            && matches!(self.request.provider.as_str(), "openai" | "anthropic")
+            && self.request.context.as_ref().is_some_and(|ctx| {
+                ctx.inference_binding.is_none()
+                    && !ctx.worker_owns_loop
+                    && !ctx.worker_handles_tools
+            });
+        let refused = rejection(status, &body, observed, native_vault);
         if let Some(input) = local
             && let Some(kind) = refused
         {
