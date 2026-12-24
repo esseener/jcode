@@ -243,6 +243,24 @@ pub fn upsert(entry: &RecentSessionMetadata) -> Result<()> {
     with_connection(|connection| upsert_with(connection, entry))
 }
 
+/// Upsert a metadata row into the index rooted at `home`.
+pub fn upsert_at(home: &std::path::Path, entry: &RecentSessionMetadata) -> Result<()> {
+    std::fs::create_dir_all(home)?;
+    let path = home.join("session-metadata-v1.sqlite3");
+    {
+        let guard = SHARED
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(shared) = guard.as_ref()
+            && shared.path == path
+        {
+            return upsert_with(&shared.connection, entry);
+        }
+    }
+    let connection = open_at(&path)?;
+    upsert_with(&connection, entry)
+}
+
 fn upsert_with(connection: &Connection, entry: &RecentSessionMetadata) -> Result<()> {
     upsert_with_resume(connection, entry, None, None, None)
 }
@@ -405,6 +423,83 @@ pub fn refresh_todo_title(session_id: &str) -> Result<()> {
     with_connection(|connection| refresh_todo_title_with(connection, session_id))
 }
 
+fn with_existing_connection_at<R>(
+    home: &std::path::Path,
+    f: impl FnOnce(&Connection) -> Result<R>,
+) -> Result<Option<R>> {
+    let path = home.join("session-metadata-v1.sqlite3");
+    if !path.exists() {
+        return Ok(None);
+    }
+    {
+        let guard = SHARED
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(shared) = guard.as_ref()
+            && shared.path == path
+        {
+            return f(&shared.connection).map(Some);
+        }
+    }
+    let connection = open_at(&path)?;
+    f(&connection).map(Some)
+}
+
+/// Remove a single session row from the default recent-session metadata index.
+pub fn delete_session(session_id: &str) -> Result<()> {
+    let session_id = session_id.trim();
+    if session_id.is_empty() {
+        return Ok(());
+    }
+    let home = crate::storage::jcode_dir()?;
+    delete_sessions_at(&home, &[session_id.to_owned()])
+}
+
+/// Remove multiple session rows from the metadata index rooted at `home`.
+/// Does nothing when the database file does not exist.
+pub fn delete_sessions_at(home: &std::path::Path, session_ids: &[String]) -> Result<()> {
+    if session_ids.is_empty() {
+        return Ok(());
+    }
+    let _ = with_existing_connection_at(home, |connection| {
+        let transaction = rusqlite::Transaction::new_unchecked(
+            connection,
+            rusqlite::TransactionBehavior::Immediate,
+        )?;
+        {
+            let mut statement =
+                transaction.prepare("DELETE FROM recent_sessions WHERE session_id = ?1")?;
+            for session_id in session_ids {
+                let id = session_id.trim();
+                if !id.is_empty() {
+                    statement.execute([id])?;
+                }
+            }
+        }
+        transaction.commit()?;
+        Ok(())
+    })?;
+    Ok(())
+}
+
+/// Read `(session_id, working_dir)` pairs from the metadata index rooted at `home`.
+/// Returns an empty list without creating the database when it does not exist.
+pub fn session_working_dirs_at(home: &std::path::Path) -> Result<Vec<(String, Option<String>)>> {
+    let result = with_existing_connection_at(home, |connection| {
+        let mut statement =
+            connection.prepare("SELECT session_id, working_dir FROM recent_sessions")?;
+        let rows = statement.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+        })?;
+        let mut entries = Vec::new();
+        for row in rows {
+            entries.push(row?);
+        }
+        Ok(entries)
+    })?;
+    Ok(result.unwrap_or_default())
+}
+
 fn refresh_todo_title_with(connection: &Connection, session_id: &str) -> Result<()> {
     let exists = connection
         .query_row(
@@ -467,5 +562,73 @@ mod tests {
         entry.custom_title = None;
         entry.saved = false;
         assert_eq!(entry.display_title(), Some("Todo goal"));
+    }
+
+    #[test]
+    fn delete_sessions_at_and_working_dirs_at_manage_index_rows() {
+        let home = std::env::temp_dir().join(format!(
+            "jcode-recent-index-delete-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&home).unwrap();
+
+        // Querying or deleting against a fresh home must not create a database file.
+        assert!(session_working_dirs_at(&home).unwrap().is_empty());
+        delete_sessions_at(&home, &["session_a".into()]).unwrap();
+        assert!(!home.join("session-metadata-v1.sqlite3").exists());
+
+        let db_path = home.join("session-metadata-v1.sqlite3");
+        let connection = open_at(&db_path).unwrap();
+        upsert_with(
+            &connection,
+            &RecentSessionMetadata {
+                session_id: "session_a".into(),
+                working_dir: Some("/proj/a".into()),
+                generated_title: Some("A".into()),
+                custom_title: None,
+                todo_title: None,
+                saved: false,
+                save_label: None,
+                updated_at_ms: 100,
+                last_active_at_ms: None,
+            },
+        )
+        .unwrap();
+        upsert_with(
+            &connection,
+            &RecentSessionMetadata {
+                session_id: "session_b".into(),
+                working_dir: Some("/proj/b".into()),
+                generated_title: Some("B".into()),
+                custom_title: None,
+                todo_title: None,
+                saved: false,
+                save_label: None,
+                updated_at_ms: 200,
+                last_active_at_ms: None,
+            },
+        )
+        .unwrap();
+        drop(connection);
+
+        let mut dirs = session_working_dirs_at(&home).unwrap();
+        dirs.sort();
+        assert_eq!(
+            dirs,
+            vec![
+                ("session_a".into(), Some("/proj/a".into())),
+                ("session_b".into(), Some("/proj/b".into())),
+            ]
+        );
+
+        delete_sessions_at(&home, &["session_a".into()]).unwrap();
+        let remaining = session_working_dirs_at(&home).unwrap();
+        assert_eq!(remaining, vec![("session_b".into(), Some("/proj/b".into()))]);
+
+        let _ = std::fs::remove_dir_all(&home);
     }
 }
