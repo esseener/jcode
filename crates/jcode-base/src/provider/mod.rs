@@ -3182,6 +3182,53 @@ impl Provider for MultiProvider {
             }
         }
 
+        // Antigravity encodes effort in the model id suffix. Its own
+        // constructor already applies the unified new-session default, so
+        // this branch only fills the gap where reconstruction changed the
+        // model after construction (initial-provider switch above, or the
+        // configured `default_model` applied inside `new_fast`):
+        // - an explicit effort suffix on the model is never overwritten;
+        // - when the model still carries the effort the constructor
+        //   applied, applying again would be a duplicate and is skipped.
+        // Other runtimes resolve the same key inside their own constructors.
+        if provider.active_provider() == ActiveProvider::Antigravity {
+            let current_model = provider.model();
+            let stripped = jcode_provider_core::strip_own_model_prefix(
+                &current_model,
+                "antigravity:",
+            );
+            if jcode_provider_core::split_antigravity_model_effort(stripped.trim()).is_none()
+                && let Some(unified) = crate::config::config()
+                    .provider
+                    .unified_default_reasoning_effort()
+                    .map(ToOwned::to_owned)
+            {
+                let ladder = provider.available_efforts();
+                let clamped = jcode_provider_core::reasoning::clamp_reasoning_effort_to_ladder(
+                    &unified,
+                    &ladder,
+                )
+                .map(str::to_owned);
+                match clamped {
+                    Some(effort)
+                        if provider.reasoning_effort().as_deref() != Some(effort.as_str()) =>
+                    {
+                        if let Err(error) = provider.set_reasoning_effort(&effort) {
+                            crate::logging::warn(&format!(
+                                "Ignoring unified default reasoning effort '{}' for new Antigravity session: {}",
+                                unified, error
+                            ));
+                        }
+                    }
+                    Some(_) => {}
+                    None => crate::logging::debug(&format!(
+                        "Unified default reasoning effort '{}' has no rung on the active Antigravity model; keeping its built-in default",
+                        unified
+                    )),
+                }
+            }
+        }
+
         Arc::new(provider)
     }
 

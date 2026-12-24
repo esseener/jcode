@@ -488,6 +488,7 @@ pub struct NamedProviderModelConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning: Option<bool>,
     /// Reasoning effort selected when this model becomes active. This overrides
+    /// `[provider].default_reasoning_effort` and the legacy
     /// `[provider].openai_reasoning_effort` for this model only.
     #[serde(
         default,
@@ -1366,6 +1367,14 @@ pub struct ProviderConfig {
     pub default_provider: Option<String>,
     /// Explicit OpenAI effort override. Unset selects persistent where supported, otherwise low if available.
     pub openai_reasoning_effort: Option<String>,
+    /// Unified reasoning-effort default for brand-new sessions on every
+    /// provider family that supports `reasoning_effort`. When set (non-blank),
+    /// it outranks the legacy per-family keys below but not an explicit
+    /// per-model `NamedProviderModelConfig.reasoning_effort` and does not
+    /// change a resumed session's persisted effort. Values a model rejects
+    /// are normalized/clamped by each runtime instead of failing creation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_reasoning_effort: Option<String>,
     /// Reasoning effort for Anthropic Messages API output_config (none|low|medium|high|xhigh; max aliases to strongest supported)
     pub anthropic_reasoning_effort: Option<String>,
     /// Request one-hour Anthropic prompt caching instead of five minutes.
@@ -1451,6 +1460,7 @@ impl Default for ProviderConfig {
             default_model: None,
             default_provider: None,
             openai_reasoning_effort: None,
+            default_reasoning_effort: None,
             anthropic_reasoning_effort: Some("low".to_string()),
             anthropic_cache_ttl_1h: true,
             openai_transport: None,
@@ -1476,6 +1486,18 @@ impl Default for ProviderConfig {
             retry_backoff_cap_secs: 30,
             request_compression: "auto".to_string(),
         }
+    }
+}
+
+impl ProviderConfig {
+    /// Unified new-session reasoning-effort default, with blank values
+    /// treated as unset so a stray `default_reasoning_effort = ""` in
+    /// `config.toml` cannot shadow the legacy per-family keys.
+    pub fn unified_default_reasoning_effort(&self) -> Option<&str> {
+        self.default_reasoning_effort
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
     }
 }
 
@@ -1765,6 +1787,54 @@ mod exhausted_usage_failover_tests {
             manual.cross_provider_failover,
             CrossProviderFailoverMode::Manual
         );
+    }
+}
+
+#[cfg(test)]
+mod default_reasoning_effort_tests {
+    use super::*;
+
+    #[test]
+    fn missing_unified_default_reasoning_effort_is_unset() {
+        let parsed: ProviderConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(parsed.default_reasoning_effort, None);
+        assert_eq!(parsed.unified_default_reasoning_effort(), None);
+        assert_eq!(ProviderConfig::default().default_reasoning_effort, None);
+    }
+
+    #[test]
+    fn unified_default_reasoning_effort_round_trips_and_skips_when_unset() {
+        let mut config = ProviderConfig::default();
+        config.default_reasoning_effort = Some("high".to_string());
+        let encoded = serde_json::to_string(&config).unwrap();
+        assert!(
+            encoded.contains("\"default_reasoning_effort\":\"high\""),
+            "{encoded}"
+        );
+        let decoded: ProviderConfig = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded.default_reasoning_effort.as_deref(), Some("high"));
+
+        let encoded_unset = serde_json::to_string(&ProviderConfig::default()).unwrap();
+        assert!(
+            !encoded_unset.contains("default_reasoning_effort"),
+            "unset unified effort must be skipped on serialize, got: {encoded_unset}"
+        );
+    }
+
+    #[test]
+    fn blank_unified_default_reasoning_effort_counts_as_unset() {
+        for blank in ["", "   ", "\t\n"] {
+            let mut config = ProviderConfig::default();
+            config.default_reasoning_effort = Some(blank.to_string());
+            assert_eq!(
+                config.unified_default_reasoning_effort(),
+                None,
+                "blank value {blank:?} must count as unset"
+            );
+        }
+        let mut config = ProviderConfig::default();
+        config.default_reasoning_effort = Some("  low  ".to_string());
+        assert_eq!(config.unified_default_reasoning_effort(), Some("low"));
     }
 }
 

@@ -139,6 +139,21 @@ struct UsageBankedResetReport {
     next_available_at: Option<String>,
 }
 
+/// Outcome of one manual Magpie refresh phase for this provider's endpoint.
+/// Present only on Magpie entries when a forced refresh ran, including the
+/// zero-target outcome (`attempted: 0`); absent (and skipped in JSON)
+/// otherwise, so older consumers see exactly the historical shape.
+#[derive(Debug, Serialize, PartialEq, Eq)]
+struct MagpieRefreshReport {
+    attempted: usize,
+    succeeded: usize,
+    failed: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    refreshed_at: Option<String>,
+}
+
 #[derive(Debug, Serialize)]
 struct UsageProviderReport {
     provider_name: String,
@@ -148,6 +163,8 @@ struct UsageProviderReport {
     banked_reset: Option<UsageBankedResetReport>,
     #[serde(skip_serializing_if = "Option::is_none")]
     openai_credits: Option<crate::usage::OpenAiCredits>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    magpie_refresh: Option<MagpieRefreshReport>,
     error: Option<String>,
 }
 
@@ -507,12 +524,19 @@ pub(super) async fn run_usage_command(emit_json: bool) -> Result<()> {
             for (key, value) in &provider.extra_info {
                 println!("{key}: {value}");
             }
+            // The structured refresh outcome is stripped out of
+            // `extra_info` by `usage_provider_report`; print it here too so
+            // a forced refresh never silently disappears in text mode.
+            for line in magpie_refresh_text_lines(provider) {
+                println!("{line}");
+            }
             continue;
         }
 
         if provider.limits.is_empty()
             && provider.extra_info.is_empty()
             && provider.openai_credits.is_none()
+            && provider.magpie_refresh.is_none()
         {
             println!("No usage data available.");
             continue;
@@ -536,7 +560,10 @@ pub(super) async fn run_usage_command(emit_json: bool) -> Result<()> {
             }
         }
 
-        if !provider.extra_info.is_empty() || provider.openai_credits.is_some() {
+        if !provider.extra_info.is_empty()
+            || provider.openai_credits.is_some()
+            || provider.magpie_refresh.is_some()
+        {
             if !provider.limits.is_empty() {
                 println!();
             }
@@ -546,10 +573,37 @@ pub(super) async fn run_usage_command(emit_json: bool) -> Result<()> {
             for (key, value) in &provider.extra_info {
                 println!("{}: {}", key, value);
             }
+            for line in magpie_refresh_text_lines(provider) {
+                println!("{line}");
+            }
         }
     }
 
     Ok(())
+}
+
+/// Text-mode rendering of the structured `magpie_refresh` outcome (the same
+/// field JSON mode emits as `providers[].magpie_refresh`). Kept as a pure
+/// helper so the text branch is unit-testable without capturing stdout.
+fn magpie_refresh_text_lines(provider: &UsageProviderReport) -> Vec<String> {
+    let Some(refresh) = &provider.magpie_refresh else {
+        return Vec::new();
+    };
+    let mut lines = vec![format!(
+        "Magpie refresh: {}/{} refreshed · {} failed",
+        refresh.succeeded, refresh.attempted, refresh.failed
+    )];
+    if let Some(error) = refresh.error.as_deref().filter(|e| !e.trim().is_empty()) {
+        lines.push(format!("Magpie refresh error: {error}"));
+    }
+    if let Some(refreshed_at) = refresh
+        .refreshed_at
+        .as_deref()
+        .filter(|e| !e.trim().is_empty())
+    {
+        lines.push(format!("Magpie refreshed at: {refreshed_at}"));
+    }
+    lines
 }
 
 fn select_auth_doctor_providers(
@@ -583,6 +637,12 @@ fn usage_provider_report(provider: &crate::usage::ProviderUsage) -> UsageProvide
     // so JSON and text both keep only the independent local activity rows.
     let failed = provider.error.is_some();
     let limits: &[_] = if failed { &[] } else { &provider.limits };
+    // Lift the raw Magpie refresh rows (attached by the usage layer on a
+    // manual force refresh) into the structured field before the failure
+    // filter below can drop them, so even an errored entry reports the
+    // refresh outcome while keeping its historical error shape.
+    let magpie_refresh = magpie_refresh_report(provider);
+    let strip_magpie_rows = magpie_refresh.is_some();
     UsageProviderReport {
         provider_name: provider.provider_name.clone(),
         limits: limits
@@ -601,6 +661,7 @@ fn usage_provider_report(provider: &crate::usage::ProviderUsage) -> UsageProvide
             .extra_info
             .iter()
             .filter(|(key, _)| !failed || crate::usage::is_local_usage_detail(key))
+            .filter(|(key, _)| !strip_magpie_rows || !is_magpie_refresh_key(key))
             .cloned()
             .collect(),
         banked_reset: banked_reset_report(provider),
@@ -609,8 +670,67 @@ fn usage_provider_report(provider: &crate::usage::ProviderUsage) -> UsageProvide
         } else {
             provider.openai_credits.clone()
         },
+        magpie_refresh,
         error: provider.error.clone(),
     }
+}
+
+/// `extra_info` keys produced by the Magpie refresh phase in
+/// `crates/jcode-base/src/usage/magpie.rs`. The producers and this parser
+/// are pinned to each other by unit tests on both sides.
+fn is_magpie_refresh_key(key: &str) -> bool {
+    matches!(
+        key,
+        "Magpie refresh" | "Magpie refresh error" | "Magpie refreshed at"
+    )
+}
+
+/// Parse the `"{succeeded}/{attempted} refreshed · {failed} failed"` summary
+/// row plus its optional error / refreshed-at rows into the JSON report.
+/// Returns `None` (leaving the raw rows untouched) when the summary is
+/// absent or malformed.
+fn magpie_refresh_report(provider: &crate::usage::ProviderUsage) -> Option<MagpieRefreshReport> {
+    let summary = provider
+        .extra_info
+        .iter()
+        .find(|(key, _)| key == "Magpie refresh")
+        .map(|(_, value)| value.as_str())?;
+    let (succeeded_text, rest) = summary.split_once('/')?;
+    let (attempted_text, failed_text) = rest.split_once('·')?;
+    let attempted: usize = attempted_text
+        .trim()
+        .strip_suffix("refreshed")?
+        .trim()
+        .parse()
+        .ok()?;
+    let succeeded: usize = succeeded_text.trim().parse().ok()?;
+    let failed: usize = failed_text
+        .trim()
+        .strip_suffix("failed")?
+        .trim()
+        .parse()
+        .ok()?;
+    if succeeded > attempted || failed > attempted {
+        return None;
+    }
+    // `attempted == 0` is a legitimate zero-target force-refresh outcome
+    // (0/0/0 with a "no refreshable quota targets" error row), not a
+    // malformed summary.
+    let extra = |wanted: &str| {
+        provider
+            .extra_info
+            .iter()
+            .find(|(key, _)| key == wanted)
+            .map(|(_, value)| value.clone())
+            .filter(|value| !value.trim().is_empty())
+    };
+    Some(MagpieRefreshReport {
+        attempted,
+        succeeded,
+        failed,
+        error: extra("Magpie refresh error"),
+        refreshed_at: extra("Magpie refreshed at"),
+    })
 }
 
 fn banked_reset_report(provider: &crate::usage::ProviderUsage) -> Option<UsageBankedResetReport> {
@@ -750,6 +870,221 @@ mod tests {
         assert_eq!(json["extra_info"], serde_json::json!([spend]));
         provider.extra_info.pop();
         assert!(usage_provider_report(&provider).extra_info.is_empty());
+    }
+
+    fn provider_with_magpie_refresh_rows(
+        summary: &str,
+        extra: &[(&str, &str)],
+    ) -> crate::usage::ProviderUsage {
+        let mut extra_info = vec![
+            ("Magpie relay".to_string(), "magpie".to_string()),
+            ("Magpie refresh".to_string(), summary.to_string()),
+        ];
+        extra_info.extend(
+            extra
+                .iter()
+                .map(|(key, value)| (key.to_string(), value.to_string())),
+        );
+        extra_info.push(("Balance".to_string(), "$1.00".to_string()));
+        crate::usage::ProviderUsage {
+            provider_name: "Antigravity [Magpie]".to_string(),
+            extra_info,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn usage_json_lifts_magpie_refresh_rows_into_structured_field() {
+        let provider = provider_with_magpie_refresh_rows(
+            "3/5 refreshed · 2 failed",
+            &[
+                ("Magpie refresh error", "HTTP 503, network error"),
+                ("Magpie refreshed at", "2026-12-24T06:07:30Z"),
+            ],
+        );
+        let json = serde_json::to_value(usage_provider_report(&provider)).unwrap();
+        assert_eq!(
+            json["magpie_refresh"],
+            serde_json::json!({
+                "attempted": 5,
+                "succeeded": 3,
+                "failed": 2,
+                "error": "HTTP 503, network error",
+                "refreshed_at": "2026-12-24T06:07:30Z",
+            })
+        );
+        // Raw rows are consumed: other extra_info is untouched.
+        assert_eq!(
+            json["extra_info"],
+            serde_json::json!([["Magpie relay", "magpie"], ["Balance", "$1.00"]])
+        );
+    }
+
+    #[test]
+    fn usage_json_omits_magpie_refresh_when_absent_and_refreshed_at_on_total_failure() {
+        let plain = crate::usage::ProviderUsage::default();
+        let json = serde_json::to_value(usage_provider_report(&plain)).unwrap();
+        assert!(json.get("magpie_refresh").is_none(), "{json}");
+
+        // Total failure: counts and error present, refreshed_at omitted,
+        // and the entry still serializes its (empty) historical shape.
+        let provider = provider_with_magpie_refresh_rows(
+            "0/2 refreshed · 2 failed",
+            &[("Magpie refresh error", "request timed out")],
+        );
+        let json = serde_json::to_value(usage_provider_report(&provider)).unwrap();
+        assert_eq!(
+            json["magpie_refresh"],
+            serde_json::json!({
+                "attempted": 2,
+                "succeeded": 0,
+                "failed": 2,
+                "error": "request timed out",
+            })
+        );
+    }
+
+    #[test]
+    fn usage_json_keeps_magpie_refresh_on_errored_entries() {
+        let mut provider = provider_with_magpie_refresh_rows(
+            "1/1 refreshed · 0 failed",
+            &[("Magpie refreshed at", "2026-12-24T06:07:30Z")],
+        );
+        provider.error = Some("token expired.".to_string());
+        let json = serde_json::to_value(usage_provider_report(&provider)).unwrap();
+        assert_eq!(json["error"], "token expired.");
+        assert_eq!(
+            json["magpie_refresh"],
+            serde_json::json!({
+                "attempted": 1,
+                "succeeded": 1,
+                "failed": 0,
+                "refreshed_at": "2026-12-24T06:07:30Z",
+            })
+        );
+        // Malformed summary rows are left untouched instead of guessed.
+        let malformed = provider_with_magpie_refresh_rows("refreshed somehow", &[]);
+        let report = usage_provider_report(&malformed);
+        assert!(report.magpie_refresh.is_none());
+        assert!(report
+            .extra_info
+            .iter()
+            .any(|(key, _)| key == "Magpie refresh"));
+    }
+
+    #[test]
+    fn usage_text_prints_magpie_refresh_counts_error_and_refreshed_at() {
+        // Partial failure: counts, sanitized error and refreshed_at all show.
+        let provider = provider_with_magpie_refresh_rows(
+            "3/5 refreshed · 2 failed",
+            &[
+                ("Magpie refresh error", "HTTP 503, network error"),
+                ("Magpie refreshed at", "2026-12-24T06:07:30Z"),
+            ],
+        );
+        let report = usage_provider_report(&provider);
+        assert_eq!(
+            magpie_refresh_text_lines(&report),
+            vec![
+                "Magpie refresh: 3/5 refreshed · 2 failed".to_string(),
+                "Magpie refresh error: HTTP 503, network error".to_string(),
+                "Magpie refreshed at: 2026-12-24T06:07:30Z".to_string(),
+            ]
+        );
+        // Raw refresh rows stay stripped from extra_info (JSON contract
+        // unchanged); the unrelated rows survive.
+        assert!(!report
+            .extra_info
+            .iter()
+            .any(|(key, _)| key.starts_with("Magpie refresh")
+                || key == "Magpie refreshed at"));
+
+        // Total failure carries counts + error but no refreshed_at line.
+        let provider = provider_with_magpie_refresh_rows(
+            "0/1 refreshed · 1 failed",
+            &[("Magpie refresh error", "initial quota fetch failed: HTTP 502")],
+        );
+        let report = usage_provider_report(&provider);
+        assert_eq!(
+            magpie_refresh_text_lines(&report),
+            vec![
+                "Magpie refresh: 0/1 refreshed · 1 failed".to_string(),
+                "Magpie refresh error: initial quota fetch failed: HTTP 502".to_string(),
+            ]
+        );
+
+        // Errored entries keep the refresh outcome visible in text mode too.
+        let mut provider = provider_with_magpie_refresh_rows(
+            "1/1 refreshed · 0 failed",
+            &[("Magpie refreshed at", "2026-12-24T06:07:30Z")],
+        );
+        provider.error = Some("token expired.".to_string());
+        let report = usage_provider_report(&provider);
+        let lines = magpie_refresh_text_lines(&report);
+        assert_eq!(lines[0], "Magpie refresh: 1/1 refreshed · 0 failed");
+        assert_eq!(lines[1], "Magpie refreshed at: 2026-12-24T06:07:30Z");
+
+        // No refresh rows -> no text lines at all.
+        let plain = usage_provider_report(&crate::usage::ProviderUsage::default());
+        assert!(magpie_refresh_text_lines(&plain).is_empty());
+    }
+
+    #[test]
+    fn magpie_refetch_failure_locks_text_and_json_shapes() {
+        // POSTs all succeeded but the refetch failed: counts stay 2/2,
+        // the sanitized refetch error is present in both surfaces, and
+        // neither carries a refreshed_at.
+        let provider = provider_with_magpie_refresh_rows(
+            "2/2 refreshed · 0 failed",
+            &[(
+                "Magpie refresh error",
+                "quota refetch failed: request timed out",
+            )],
+        );
+        let report = usage_provider_report(&provider);
+        let json = serde_json::to_value(&report).unwrap();
+        assert_eq!(
+            json["magpie_refresh"],
+            serde_json::json!({
+                "attempted": 2,
+                "succeeded": 2,
+                "failed": 0,
+                "error": "quota refetch failed: request timed out",
+            })
+        );
+        assert_eq!(
+            magpie_refresh_text_lines(&report),
+            vec![
+                "Magpie refresh: 2/2 refreshed · 0 failed".to_string(),
+                "Magpie refresh error: quota refetch failed: request timed out".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn magpie_zero_target_outcome_lifts_into_json_and_text() {
+        let provider = provider_with_magpie_refresh_rows(
+            "0/0 refreshed · 0 failed",
+            &[("Magpie refresh error", "no refreshable quota targets")],
+        );
+        let report = usage_provider_report(&provider);
+        let json = serde_json::to_value(&report).unwrap();
+        assert_eq!(
+            json["magpie_refresh"],
+            serde_json::json!({
+                "attempted": 0,
+                "succeeded": 0,
+                "failed": 0,
+                "error": "no refreshable quota targets",
+            })
+        );
+        assert_eq!(
+            magpie_refresh_text_lines(&report),
+            vec![
+                "Magpie refresh: 0/0 refreshed · 0 failed".to_string(),
+                "Magpie refresh error: no refreshable quota targets".to_string(),
+            ]
+        );
     }
 
     #[test]

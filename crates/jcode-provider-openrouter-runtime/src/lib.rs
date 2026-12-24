@@ -964,25 +964,43 @@ impl OpenRouterProvider {
         self.model_reasoning_config().and_then(|config| config.0)
     }
 
-    fn configured_compat_effort() -> &'static str {
-        jcode_base::config::config()
-            .provider
-            .openai_reasoning_effort
-            .as_deref()
-            .unwrap_or("low")
+    /// Legacy-compatible effort source: the unified
+    /// `[provider].default_reasoning_effort` wins over the legacy OpenAI
+    /// family key. Blank strings count as unset.
+    fn configured_compat_effort() -> Option<String> {
+        let provider = &jcode_base::config::config().provider;
+        provider
+            .unified_default_reasoning_effort()
+            .map(ToOwned::to_owned)
+            .or_else(|| provider.openai_reasoning_effort.clone())
     }
 
     fn configured_effort_for_model(&self) -> Option<String> {
-        self.model_reasoning_config()
-            .and_then(|config| config.1.clone())
-            .or_else(|| {
-                if self.builtin_azure {
-                    jcode_base::auth::azure::load_reasoning_effort()
-                } else {
-                    Some(Self::configured_compat_effort().into())
-                }
-            })
-            .and_then(|effort| self.normalize_reasoning_effort_for_self(&effort))
+        let model_effort = self
+            .model_reasoning_config()
+            .and_then(|config| config.1.clone());
+        let unified = jcode_base::config::config()
+            .provider
+            .unified_default_reasoning_effort()
+            .map(ToOwned::to_owned);
+        let (family, builtin) = if self.builtin_azure {
+            (jcode_base::auth::azure::load_reasoning_effort(), None)
+        } else {
+            (Self::configured_compat_effort(), Some("low".to_string()))
+        };
+        // Priority: per-model config > unified default > legacy family key
+        // (or the Azure store) > compat built-in default. A candidate this
+        // model's vocabulary rejects falls through to the next one instead
+        // of failing new-session creation.
+        jcode_provider_core::reasoning::first_normalized_reasoning_effort(
+            [
+                model_effort.as_deref(),
+                unified.as_deref(),
+                family.as_deref(),
+                builtin.as_deref(),
+            ],
+            |effort| self.normalize_reasoning_effort_for_self(effort),
+        )
     }
 
     pub(crate) fn supports_any_reasoning_effort(&self) -> bool {
@@ -1005,25 +1023,49 @@ impl OpenRouterProvider {
     }
 
     /// Initial reasoning effort at construction. Named/compat profiles that
-    /// support effort honor the user's configured `openai_reasoning_effort`
-    /// (issue #352: previously hardcoded to None so the config was ignored).
+    /// support effort honor the user's configured effort (issue #352:
+    /// previously hardcoded to None so the config was ignored), with the
+    /// unified `[provider].default_reasoning_effort` outranking the legacy
+    /// `openai_reasoning_effort`. Real OpenRouter (unified reasoning) only
+    /// honors the unified key, normalized through its own vocabulary
+    /// (`max` aliases to `xhigh`), so legacy behavior there is unchanged.
     fn initial_reasoning_effort(
         reasoning_effort_support: Option<bool>,
         profile_id: Option<&str>,
+        send_openrouter_headers: bool,
     ) -> Option<String> {
+        let provider = &jcode_base::config::config().provider;
+        let unified = provider
+            .unified_default_reasoning_effort()
+            .map(ToOwned::to_owned);
         let supported = reasoning_effort_support.unwrap_or(
             Self::profile_supports_reasoning_effort(profile_id)
                 || Self::profile_supports_openai_reasoning_effort(profile_id),
         );
-        if !supported {
-            return None;
+        if supported {
+            let normalize: fn(&str) -> Option<String> =
+                if Self::profile_supports_openai_reasoning_effort(profile_id) {
+                    Self::normalize_openai_reasoning_effort
+                } else {
+                    Self::normalize_reasoning_effort
+                };
+            return jcode_provider_core::reasoning::first_normalized_reasoning_effort(
+                [
+                    unified.as_deref(),
+                    provider.openai_reasoning_effort.as_deref(),
+                    Some("low"),
+                ],
+                normalize,
+            );
         }
-        let effort = Self::configured_compat_effort();
-        if Self::profile_supports_openai_reasoning_effort(profile_id) {
-            Self::normalize_openai_reasoning_effort(effort)
-        } else {
-            Self::normalize_reasoning_effort(effort)
+        if unified.is_some()
+            && Self::profile_supports_unified_reasoning(profile_id, send_openrouter_headers)
+        {
+            return Self::normalize_unified_reasoning_effort(
+                unified.as_deref().unwrap_or_default(),
+            );
         }
+        None
     }
 
     fn profile_rejects_image_input(profile_id: Option<&str>) -> bool {
@@ -1670,11 +1712,17 @@ impl OpenRouterProvider {
             client: jcode_provider_core::shared_http_client(),
             model: Arc::new(RwLock::new(model)),
             reasoning_effort: Arc::new(RwLock::new(if builtin_azure {
-                jcode_base::auth::azure::load_reasoning_effort()
-                    .as_deref()
-                    .and_then(Self::normalize_openai_reasoning_effort)
+                let unified = jcode_base::config::config()
+                    .provider
+                    .unified_default_reasoning_effort()
+                    .map(ToOwned::to_owned);
+                let azure = jcode_base::auth::azure::load_reasoning_effort();
+                jcode_provider_core::reasoning::first_normalized_reasoning_effort(
+                    [unified.as_deref(), azure.as_deref()],
+                    Self::normalize_openai_reasoning_effort,
+                )
             } else {
-                Self::initial_reasoning_effort(None, profile_id.as_deref())
+                Self::initial_reasoning_effort(None, profile_id.as_deref(), send_openrouter_headers)
             })),
             api_base,
             auth,
@@ -1783,7 +1831,11 @@ impl OpenRouterProvider {
         Ok(Self {
             client: jcode_provider_core::shared_http_client(),
             model: Arc::new(RwLock::new(DEFAULT_MODEL.to_string())),
-            reasoning_effort: Arc::new(RwLock::new(None)),
+            reasoning_effort: Arc::new(RwLock::new(Self::initial_reasoning_effort(
+                None,
+                None,
+                true,
+            ))),
             api_base: DEFAULT_API_BASE.to_string(),
             auth,
             supports_provider_features: true,

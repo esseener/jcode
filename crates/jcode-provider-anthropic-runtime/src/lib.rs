@@ -629,12 +629,12 @@ impl AnthropicProvider {
         let max_tokens_override = jcode_env::var("JCODE_ANTHROPIC_MAX_TOKENS")
             .ok()
             .and_then(|v| v.trim().parse::<u32>().ok());
-        let reasoning_effort = jcode_base::config::config()
-            .provider
-            .anthropic_reasoning_effort
-            .as_deref()
-            .and_then(Self::normalize_reasoning_effort)
-            .map(|effort| Self::store_effort_for_model(&model, &effort));
+        let provider_config = &jcode_base::config::config().provider;
+        let reasoning_effort = Self::configured_initial_effort(
+            provider_config.unified_default_reasoning_effort(),
+            provider_config.anthropic_reasoning_effort.as_deref(),
+            &model,
+        );
 
         let direct_transport = DirectTransportConfig::from_env();
         let profile_api_key = jcode_env::var_os("JCODE_ANTHROPIC_API_BASE")
@@ -707,6 +707,44 @@ impl AnthropicProvider {
 
     fn model_supports_reasoning_effort(model: &str) -> bool {
         jcode_provider_core::anthropic_reasoning_caps(model).supports_reasoning_effort()
+    }
+
+    /// New-session initial effort: unified `[provider].default_reasoning_effort`
+    /// outranks the legacy `anthropic_reasoning_effort`; each candidate is
+    /// normalized and clamped to the model's caps, and an unusable candidate
+    /// falls through to `None` (the per-model built-in default in
+    /// `effort_for_model`) rather than failing construction. Models without
+    /// effort support keep the stored value inert (`effort_for_model`
+    /// returns `None` for them).
+    ///
+    /// The clamp here deliberately goes through the shared
+    /// `clamp_reasoning_effort_to_ladder` (with its bidirectional
+    /// `max` <-> `xhigh` alias) instead of `store_effort_for_model`: a
+    /// unified `xhigh` on a `max`-only model such as `claude-sonnet-4-6`
+    /// must land on `max`, matching the shared convention. The explicit
+    /// `set_reasoning_effort` path keeps its historical resolution
+    /// (`xhigh` -> `high` there), pinned by `reasoning_tests.rs`.
+    fn configured_initial_effort(
+        unified: Option<&str>,
+        family: Option<&str>,
+        model: &str,
+    ) -> Option<String> {
+        let candidate = jcode_provider_core::reasoning::first_normalized_reasoning_effort(
+            [unified, family],
+            Self::normalize_reasoning_effort,
+        )?;
+        let ladder = jcode_provider_core::anthropic_selectable_efforts(model);
+        if ladder.is_empty() {
+            return Some(Self::store_effort_for_model(model, &candidate));
+        }
+        Some(
+            jcode_provider_core::reasoning::clamp_reasoning_effort_to_ladder(
+                &candidate,
+                &ladder,
+            )
+            .map(str::to_owned)
+            .unwrap_or_else(|| Self::store_effort_for_model(model, &candidate)),
+        )
     }
 
     fn normalize_reasoning_effort(raw: &str) -> Option<String> {

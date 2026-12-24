@@ -61,6 +61,7 @@ impl OpenRouterProvider {
             reasoning_effort: Arc::new(RwLock::new(Self::initial_reasoning_effort(
                 None,
                 Some(&resolved.id),
+                false,
             ))),
             api_base,
             auth,

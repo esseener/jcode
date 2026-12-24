@@ -33,6 +33,24 @@ pub struct AntigravityProvider {
     #[cfg(test)]
     test_command: Option<std::path::PathBuf>,
 }
+/// Outcome of applying the unified `[provider].default_reasoning_effort`
+/// inside `AntigravityProvider` (construction must never fail because of
+/// it, so failures are reported as values for the caller to log).
+#[allow(dead_code)]
+enum AppliedUnifiedDefault {
+    /// No unified default configured.
+    NotConfigured,
+    /// The clamped effort that was applied to the selected model.
+    Applied(String),
+    /// Configured, but the active model's ladder has no rung for it.
+    NoLadderRung(String),
+    /// The active model id already carries an explicit effort suffix
+    /// (from config `default_model` or `JCODE_ANTIGRAVITY_MODEL`); the
+    /// unified default must never overwrite it.
+    ExplicitSuffixSkipped(String),
+    /// Configured and clamped, but applying it failed.
+    Failed(String, anyhow::Error),
+}
 impl Default for AntigravityProvider {
     fn default() -> Self {
         Self::new()
@@ -41,7 +59,7 @@ impl Default for AntigravityProvider {
 impl AntigravityProvider {
     pub fn new() -> Self {
         // Legacy private-API snapshots are deliberately not reused for ACP.
-        Self {
+        let provider = Self {
             model: Arc::new(RwLock::new(
                 jcode_env::var("JCODE_ANTIGRAVITY_MODEL").unwrap_or_else(|_| "default".into()),
             )),
@@ -56,7 +74,182 @@ impl AntigravityProvider {
             context_lost: Arc::new(RwLock::new(std::collections::HashSet::new())),
             #[cfg(test)]
             test_command: None,
+        };
+        // Apply the unified `[provider].default_reasoning_effort` here, in
+        // the provider's own constructor, so every entry point gets it:
+        // `MultiProvider`/`fork_for_new_session`, the direct
+        // `--provider antigravity` construction in `provider_init.rs`, and
+        // any other `AntigravityProvider::new()` caller. Callers that apply
+        // an explicit `--effort`, a persisted-session effort, or an
+        // orchestration role effort do so after construction and therefore
+        // still win; `fork()` (resume path) never re-reads this default.
+        provider.apply_unified_default_reasoning_effort();
+        provider
+    }
+    /// Config-backed unified default: hot-reads the current config like the
+    /// other providers' constructors, clamps into the active model's ladder,
+    /// and treats any failure as non-fatal (construction must not fail).
+    fn apply_unified_default_reasoning_effort(&self) {
+        let unified = jcode_base::config::config()
+            .provider
+            .unified_default_reasoning_effort()
+            .map(ToOwned::to_owned);
+        match self.apply_unified_default_reasoning_effort_value(unified.as_deref()) {
+            AppliedUnifiedDefault::Applied(_)
+            | AppliedUnifiedDefault::NotConfigured
+            | AppliedUnifiedDefault::ExplicitSuffixSkipped(_) => {}
+            AppliedUnifiedDefault::NoLadderRung(unified) => {
+                jcode_base::logging::debug(&format!(
+                    "Unified default reasoning effort '{unified}' has no rung on the active Antigravity model ({model}); keeping its built-in default",
+                    model = self.model()
+                ));
+            }
+            AppliedUnifiedDefault::Failed(unified, error) => {
+                jcode_base::logging::warn(&format!(
+                    "Ignoring unified default reasoning effort '{unified}' for new Antigravity session: {error}"
+                ));
+            }
         }
+    }
+    /// Value-parameterized core of
+    /// [`Self::apply_unified_default_reasoning_effort`] (split out so tests
+    /// can drive it without mutating the global config). Returns the
+    /// clamped effort that was applied, when one was.
+    fn apply_unified_default_reasoning_effort_value(
+        &self,
+        unified: Option<&str>,
+    ) -> AppliedUnifiedDefault {
+        let Some(unified) = unified.map(str::trim).filter(|v| !v.is_empty()) else {
+            return AppliedUnifiedDefault::NotConfigured;
+        };
+        // An explicit effort suffix in the selected model id (config
+        // `default_model="gemini-4-neon-low"` or
+        // `JCODE_ANTIGRAVITY_MODEL=gemini-4-neon-low`) is a deliberate
+        // per-model choice and always wins over the unified default.
+        let owned_model = self.model();
+        let current = jcode_provider_core::strip_own_model_prefix(&owned_model, "antigravity:");
+        if jcode_provider_core::split_antigravity_model_effort(current.trim()).is_some() {
+            return AppliedUnifiedDefault::ExplicitSuffixSkipped(current.trim().to_string());
+        }
+        let ladder = self.available_efforts();
+        let Some(clamped) =
+            jcode_provider_core::reasoning::clamp_reasoning_effort_to_ladder(unified, &ladder)
+        else {
+            return AppliedUnifiedDefault::NoLadderRung(unified.to_string());
+        };
+        match self.set_reasoning_effort(clamped) {
+            Ok(()) => AppliedUnifiedDefault::Applied(clamped.to_string()),
+            Err(error) => AppliedUnifiedDefault::Failed(unified.to_string(), error),
+        }
+    }
+    /// Ordered effort ladder for an exact base model id from catalog
+    /// siblings (`<base>-low`, `<base>-medium`, ...), with the same
+    /// at-least-two-variants rule as
+    /// [`jcode_provider_core::antigravity_efforts_from_catalog`] (a single
+    /// shipped tier such as `gpt-oss-120b-medium` exposes no picker).
+    fn effort_ladder_for_base(models: &[CatalogModel], base: &str) -> Vec<&'static str> {
+        let mut found = [false; 4];
+        for entry in models {
+            if let Some((candidate_base, effort)) =
+                jcode_provider_core::split_antigravity_model_effort(&entry.id)
+                && candidate_base.eq_ignore_ascii_case(base)
+                && let Some(pos) = jcode_provider_core::ANTIGRAVITY_EFFORT_SUFFIXES
+                    .iter()
+                    .position(|e| *e == effort)
+            {
+                found[pos] = true;
+            }
+        }
+        let mut efforts: Vec<&'static str> =
+            jcode_provider_core::ANTIGRAVITY_EFFORT_SUFFIXES
+                .iter()
+                .copied()
+                .zip(found)
+                .filter_map(|(effort, present)| present.then_some(effort))
+                .collect();
+        if efforts.len() < 2 {
+            return Vec::new();
+        }
+        efforts.push("swarm");
+        efforts
+    }
+    /// Resolve `(effort base model, ladder)` for the current selection:
+    ///
+    /// 1. the current model when it carries an effort suffix (its own base);
+    /// 2. the catalog's default model when the selection is `default`;
+    /// 3. the current no-suffix model treated as its own base, with the
+    ///    ladder taken from catalog siblings of that base;
+    /// 4. the documented built-in default family (`gemini-4-neon`, the same
+    ///    fallback `inferred_antigravity_efforts` uses for `default`) when
+    ///    nothing is loaded yet, with its inferred ladder.
+    ///
+    /// Returns an empty ladder when the resolved model exposes no effort
+    /// variants, so callers keep their existing rejecting behavior there.
+    fn resolve_effort_base_and_ladder(&self) -> (String, Vec<&'static str>) {
+        let snapshot = self.snapshot();
+        let current = jcode_provider_core::strip_own_model_prefix(&self.model(), "antigravity:")
+            .trim()
+            .to_string();
+        let mut candidates: Vec<String> = Vec::new();
+        if !current.is_empty() && !current.eq_ignore_ascii_case("default") {
+            candidates.push(current.clone());
+        }
+        if current.is_empty() || current.eq_ignore_ascii_case("default") {
+            if let Some(default_id) = snapshot.default_model_id.as_deref() {
+                let default_id = default_id.trim();
+                if !default_id.is_empty() {
+                    candidates.push(default_id.to_string());
+                }
+            }
+        }
+        // Suffixed candidates resolve through their own base family.
+        for candidate in &candidates {
+            if let Some((base, _)) =
+                jcode_provider_core::split_antigravity_model_effort(candidate)
+            {
+                let ladder = if snapshot.models.is_empty() {
+                    jcode_provider_core::inferred_reasoning_efforts(
+                        Some("antigravity"),
+                        Some(candidate),
+                    )
+                } else {
+                    Self::effort_ladder_for_base(&snapshot.models, base)
+                };
+                return (base.to_string(), ladder);
+            }
+        }
+        // No-suffix candidates are their own base; siblings in the catalog
+        // define the ladder.
+        for candidate in &candidates {
+            let ladder = Self::effort_ladder_for_base(&snapshot.models, candidate);
+            if !ladder.is_empty() {
+                return (candidate.clone(), ladder);
+            }
+        }
+        if current.is_empty() || current.eq_ignore_ascii_case("default") {
+            let base = "gemini-4-neon";
+            let ladder = if snapshot.models.is_empty() {
+                jcode_provider_core::inferred_reasoning_efforts(Some("antigravity"), Some("default"))
+            } else {
+                let catalog_ladder = Self::effort_ladder_for_base(&snapshot.models, base);
+                if catalog_ladder.is_empty() {
+                    jcode_provider_core::inferred_reasoning_efforts(
+                        Some("antigravity"),
+                        Some("default"),
+                    )
+                } else {
+                    catalog_ladder
+                }
+            };
+            return (base.to_string(), ladder);
+        }
+        let base = candidates.into_iter().next().unwrap_or(current);
+        let ladder = if snapshot.models.is_empty() {
+            jcode_provider_core::inferred_reasoning_efforts(Some("antigravity"), Some(&base))
+        } else {
+            Vec::new()
+        };
+        (base, ladder)
     }
     fn effective_model_for_effort(&self) -> String {
         let current = self.model();
@@ -364,7 +557,7 @@ impl Provider for AntigravityProvider {
             }
             return Ok(());
         }
-        let available = self.available_efforts();
+        let (base, available) = self.resolve_effort_base_and_ladder();
         ensure!(
             !available.is_empty(),
             "Current Antigravity model '{}' does not expose reasoning effort variants",
@@ -376,13 +569,6 @@ impl Provider for AntigravityProvider {
             effort,
             available.join("|")
         );
-        let effective = self.effective_model_for_effort();
-        let (base, _) = jcode_provider_core::split_antigravity_model_effort(&effective)
-            .with_context(|| {
-                format!(
-                    "Antigravity model '{effective}' does not map reasoning effort via model suffix"
-                )
-            })?;
         let target_effort = if requested == "swarm" {
             jcode_base::prompt::swarm_root_reasoning_effort(&requested)
                 .filter(|candidate| available.iter().any(|entry| entry == candidate))
@@ -404,7 +590,7 @@ impl Provider for AntigravityProvider {
             .find_map(|entry| {
                 let (candidate_base, candidate_effort) =
                     jcode_provider_core::split_antigravity_model_effort(&entry.id)?;
-                (candidate_base.eq_ignore_ascii_case(base) && candidate_effort == target_effort)
+                (candidate_base.eq_ignore_ascii_case(&base) && candidate_effort == target_effort)
                     .then(|| entry.id.clone())
             })
             .unwrap_or_else(|| format!("{base}-{target_effort}"));
@@ -415,15 +601,7 @@ impl Provider for AntigravityProvider {
         Ok(())
     }
     fn available_efforts(&self) -> Vec<&'static str> {
-        let effective = self.effective_model_for_effort();
-        let snapshot = self.snapshot();
-        if !snapshot.models.is_empty() {
-            return jcode_provider_core::antigravity_efforts_from_catalog(
-                &effective,
-                snapshot.models.iter().map(|m| m.id.as_str()),
-            );
-        }
-        jcode_provider_core::inferred_reasoning_efforts(Some("antigravity"), Some(&effective))
+        self.resolve_effort_base_and_ladder().1
     }
     fn handles_tools_internally(&self) -> bool {
         true

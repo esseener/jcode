@@ -2,6 +2,18 @@ use super::*;
 #[cfg(unix)]
 use tokio_stream::StreamExt;
 
+/// Single lock shared by every test in this module that mutates process-wide
+/// environment (`JCODE_HOME`/`HOME`/`JCODE_ANTIGRAVITY_MODEL`) or the global
+/// config cache, so those tests can never race each other.
+static ENV_TEST_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+
+fn env_test_lock() -> std::sync::MutexGuard<'static, ()> {
+    ENV_TEST_LOCK
+        .get_or_init(|| std::sync::Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 #[test]
 fn discovers_future_models_in_both_protocol_shapes() {
     for value in [
@@ -593,6 +605,10 @@ fn prompt_usage_parses_canonical_aliases_and_never_fabricates_zero() {
 
 #[test]
 fn reasoning_effort_discovers_and_switches_sibling_models_including_swarm() {
+    // `new()` and the swarm path hot-read the global config (including
+    // `agents.swarm_root_effort`); hold the shared env lock so concurrent
+    // config-mutating tests cannot swap the cached config mid-test.
+    let _lock = env_test_lock();
     let provider = AntigravityProvider::new();
     let (catalog, _) = transport::catalog(&json!({
         "models": {
@@ -640,4 +656,242 @@ fn reasoning_effort_discovers_and_switches_sibling_models_including_swarm() {
     assert_eq!(provider.reasoning_effort(), None);
     assert!(provider.available_efforts().is_empty());
     assert!(provider.set_reasoning_effort("high").is_err());
+}
+
+fn neon_catalog() -> CatalogSnapshot {
+    let (catalog, _) = transport::catalog(&json!({
+        "models": {
+            "currentModelId": "gemini-4-neon-low",
+            "availableModels": [
+                {"modelId": "gemini-4-neon-low"},
+                {"modelId": "gemini-4-neon-medium"},
+                {"modelId": "gemini-4-neon-high"},
+                {"modelId": "gemini-4-neon-xhigh"},
+                {"modelId": "gemini-3-flash"}
+            ]
+        }
+    }))
+    .unwrap();
+    catalog
+}
+
+#[test]
+fn unified_default_applies_on_default_model_without_catalog() {
+    // Fresh `AntigravityProvider::new()` starts on model `default` with no
+    // catalog loaded: the unified default must resolve the built-in default
+    // family and clamp (`max` -> `xhigh`) instead of failing on the
+    // suffix-less `default` id.
+    let provider = AntigravityProvider::new();
+    provider.set_model("default").unwrap();
+    assert_eq!(provider.reasoning_effort(), None);
+    match provider.apply_unified_default_reasoning_effort_value(Some("max")) {
+        AppliedUnifiedDefault::Applied(effort) => assert_eq!(effort, "xhigh"),
+        other => panic!("expected applied xhigh, got {}", other_label(&other)),
+    }
+    assert_eq!(provider.model(), "gemini-4-neon-xhigh");
+    assert_eq!(provider.reasoning_effort().as_deref(), Some("xhigh"));
+
+    // An explicit effort applied after construction still wins.
+    provider.set_reasoning_effort("low").unwrap();
+    assert_eq!(provider.model(), "gemini-4-neon-low");
+    assert_eq!(provider.reasoning_effort().as_deref(), Some("low"));
+}
+
+#[test]
+fn unified_default_applies_on_no_suffix_model_from_catalog_siblings() {
+    // No-suffix model that is its own effort base: the ladder comes from
+    // catalog siblings, and applying an effort rewrites the model to the
+    // matching sibling.
+    let provider = AntigravityProvider::new();
+    provider.remember(neon_catalog());
+    provider.set_model("gemini-4-neon").unwrap();
+    assert_eq!(provider.reasoning_effort(), None);
+    assert_eq!(
+        provider.available_efforts(),
+        vec!["low", "medium", "high", "xhigh", "swarm"]
+    );
+    match provider.apply_unified_default_reasoning_effort_value(Some("high")) {
+        AppliedUnifiedDefault::Applied(effort) => assert_eq!(effort, "high"),
+        other => panic!("expected applied high, got {}", other_label(&other)),
+    }
+    assert_eq!(provider.model(), "gemini-4-neon-high");
+    assert_eq!(provider.reasoning_effort().as_deref(), Some("high"));
+
+    // Direct explicit selection on a no-suffix model works the same way.
+    provider.set_model("gemini-4-neon").unwrap();
+    provider.set_reasoning_effort("medium").unwrap();
+    assert_eq!(provider.model(), "gemini-4-neon-medium");
+}
+
+#[test]
+fn unified_default_applies_on_default_model_with_catalog_default() {
+    // `default` selection with a loaded catalog resolves through the
+    // catalog's default model id (not the hard-coded family).
+    let provider = AntigravityProvider::new();
+    provider.remember(neon_catalog());
+    provider.set_model("default").unwrap();
+    assert_eq!(provider.reasoning_effort().as_deref(), Some("low"));
+    match provider.apply_unified_default_reasoning_effort_value(Some("xhigh")) {
+        AppliedUnifiedDefault::Applied(effort) => assert_eq!(effort, "xhigh"),
+        other => panic!("expected applied xhigh, got {}", other_label(&other)),
+    }
+    assert_eq!(provider.model(), "gemini-4-neon-xhigh");
+}
+
+#[test]
+fn unified_default_is_inert_on_effortless_no_suffix_model() {
+    let provider = AntigravityProvider::new();
+    provider.remember(neon_catalog());
+    provider.set_model("gemini-3-flash").unwrap();
+    assert!(provider.available_efforts().is_empty());
+    match provider.apply_unified_default_reasoning_effort_value(Some("high")) {
+        AppliedUnifiedDefault::NoLadderRung(effort) => assert_eq!(effort, "high"),
+        other => panic!("expected no-ladder-rung, got {}", other_label(&other)),
+    }
+    assert_eq!(provider.model(), "gemini-3-flash");
+    match provider.apply_unified_default_reasoning_effort_value(None) {
+        AppliedUnifiedDefault::NotConfigured => {}
+        other => panic!("expected not-configured, got {}", other_label(&other)),
+    }
+}
+
+fn other_label(outcome: &AppliedUnifiedDefault) -> &'static str {
+    match outcome {
+        AppliedUnifiedDefault::NotConfigured => "not-configured",
+        AppliedUnifiedDefault::Applied(_) => "applied",
+        AppliedUnifiedDefault::NoLadderRung(_) => "no-ladder-rung",
+        AppliedUnifiedDefault::ExplicitSuffixSkipped(_) => "explicit-suffix-skipped",
+        AppliedUnifiedDefault::Failed(_, _) => "failed",
+    }
+}
+
+/// Regression for the direct `--provider antigravity` entry point (and
+/// every other `AntigravityProvider::new()` caller): construction itself
+/// must apply `[provider].default_reasoning_effort` from the live config.
+#[test]
+fn new_constructor_applies_unified_default_from_config() {
+    let _lock = env_test_lock();
+    let temp = tempfile::tempdir().unwrap();
+    let jcode_home = temp.path().join("jcode-home");
+    std::fs::create_dir_all(&jcode_home).unwrap();
+    std::fs::write(
+        jcode_home.join("config.toml"),
+        "[provider]\ndefault_reasoning_effort = \"high\"\n",
+    )
+    .unwrap();
+    let _jcode_home = jcode_env::EnvVarGuard::set("JCODE_HOME", &jcode_home);
+    let _home = jcode_env::EnvVarGuard::set("HOME", temp.path());
+    let _appdata =
+        jcode_env::EnvVarGuard::set("APPDATA", temp.path().join("AppData").join("Roaming"));
+    let _model_env = jcode_env::EnvVarGuard::remove("JCODE_ANTIGRAVITY_MODEL");
+    jcode_base::config::invalidate_config_cache();
+
+    let provider = AntigravityProvider::new();
+    let applied_model = provider.model();
+    let applied_effort = provider.reasoning_effort();
+    drop(provider);
+    drop(_jcode_home);
+    drop(_home);
+    drop(_appdata);
+    drop(_model_env);
+    jcode_base::config::invalidate_config_cache();
+
+    assert_eq!(
+        applied_model, "gemini-4-neon-high",
+        "AntigravityProvider::new() must apply the unified default"
+    );
+    assert_eq!(applied_effort.as_deref(), Some("high"));
+}
+
+#[test]
+fn unified_default_never_overwrites_explicit_model_suffix() {
+    // A model id that already carries an effort suffix is an explicit
+    // per-model choice (config `default_model` or env model); the unified
+    // default must leave it untouched.
+    let provider = AntigravityProvider::new();
+    provider.set_model("gemini-4-neon-low").unwrap();
+    match provider.apply_unified_default_reasoning_effort_value(Some("high")) {
+        AppliedUnifiedDefault::ExplicitSuffixSkipped(model) => {
+            assert_eq!(model, "gemini-4-neon-low")
+        }
+        other => panic!(
+            "expected explicit-suffix-skipped, got {}",
+            other_label(&other)
+        ),
+    }
+    assert_eq!(provider.model(), "gemini-4-neon-low");
+    assert_eq!(provider.reasoning_effort().as_deref(), Some("low"));
+
+    // The same unified value still applies once the suffix is removed.
+    provider.set_model("gemini-4-neon").unwrap();
+    match provider.apply_unified_default_reasoning_effort_value(Some("high")) {
+        AppliedUnifiedDefault::Applied(effort) => assert_eq!(effort, "high"),
+        other => panic!("expected applied high, got {}", other_label(&other)),
+    }
+    assert_eq!(provider.model(), "gemini-4-neon-high");
+}
+
+#[test]
+fn unified_default_applies_to_known_family_with_empty_catalog() {
+    // A fresh provider has an empty catalog; known no-suffix reasoning
+    // families infer their ladder instead of silently failing.
+    let provider = AntigravityProvider::new();
+    provider.set_model("gemini-4-neon").unwrap();
+    match provider.apply_unified_default_reasoning_effort_value(Some("high")) {
+        AppliedUnifiedDefault::Applied(effort) => assert_eq!(effort, "high"),
+        other => panic!("expected applied high, got {}", other_label(&other)),
+    }
+    assert_eq!(provider.model(), "gemini-4-neon-high");
+
+    // `xhigh` is above this family's top rung and clamps down to `high`.
+    provider.set_model("gemini-4-carbon").unwrap();
+    match provider.apply_unified_default_reasoning_effort_value(Some("xhigh")) {
+        AppliedUnifiedDefault::Applied(effort) => assert_eq!(effort, "high"),
+        other => panic!("expected applied high, got {}", other_label(&other)),
+    }
+    assert_eq!(provider.model(), "gemini-4-carbon-high");
+
+    // Unknown models keep the inert behavior.
+    provider.set_model("future-2099").unwrap();
+    match provider.apply_unified_default_reasoning_effort_value(Some("high")) {
+        AppliedUnifiedDefault::NoLadderRung(effort) => assert_eq!(effort, "high"),
+        other => panic!("expected no-ladder-rung, got {}", other_label(&other)),
+    }
+    assert_eq!(provider.model(), "future-2099");
+}
+
+/// `JCODE_ANTIGRAVITY_MODEL=gemini-4-neon-low` in `new()` must survive a
+/// configured unified `high`: construction never overwrites an explicit
+/// effort suffix.
+#[test]
+fn new_constructor_preserves_explicit_env_model_suffix() {
+    let _lock = env_test_lock();
+    let temp = tempfile::tempdir().unwrap();
+    let jcode_home = temp.path().join("jcode-home");
+    std::fs::create_dir_all(&jcode_home).unwrap();
+    std::fs::write(
+        jcode_home.join("config.toml"),
+        "[provider]\ndefault_reasoning_effort = \"high\"\n",
+    )
+    .unwrap();
+    let _jcode_home = jcode_env::EnvVarGuard::set("JCODE_HOME", &jcode_home);
+    let _home = jcode_env::EnvVarGuard::set("HOME", temp.path());
+    let _appdata =
+        jcode_env::EnvVarGuard::set("APPDATA", temp.path().join("AppData").join("Roaming"));
+    let _model_env =
+        jcode_env::EnvVarGuard::set("JCODE_ANTIGRAVITY_MODEL", "gemini-4-neon-low");
+    jcode_base::config::invalidate_config_cache();
+
+    let provider = AntigravityProvider::new();
+    let applied_model = provider.model();
+    let applied_effort = provider.reasoning_effort();
+    drop(provider);
+    drop(_jcode_home);
+    drop(_home);
+    drop(_appdata);
+    drop(_model_env);
+    jcode_base::config::invalidate_config_cache();
+
+    assert_eq!(applied_model, "gemini-4-neon-low");
+    assert_eq!(applied_effort.as_deref(), Some("low"));
 }

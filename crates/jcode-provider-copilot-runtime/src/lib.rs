@@ -145,11 +145,31 @@ impl CopilotApiProvider {
         copilot_model_efforts(&catalog, model)
     }
 
-    /// Selected effort, only if the model supports that exact level, so
-    /// switching models never sends an unsupported level.
+    /// Selected effort clamped into the model's advertised ladder, so
+    /// switching models never sends an unsupported level. Exact rungs win;
+    /// otherwise the shared ladder clamp applies (`max` <-> `xhigh` aliases
+    /// and nearest rung at or below), which is what lets a configured
+    /// unified default of `max`/`xhigh` land on `high` for a catalog model
+    /// such as `gpt-6.1-sol` that only advertises `low|medium|high`.
+    /// Explicit user selection keeps its strict exact-match validation in
+    /// `set_reasoning_effort`; this clamp only resolves the stored value
+    /// against the live catalog at send/query time.
     fn effective_reasoning_effort(&self, model: &str) -> Option<String> {
         let effort = self.current_reasoning_effort()?;
-        self.efforts_for(model).contains(&effort).then_some(effort)
+        let ladder = self.efforts_for(model);
+        if effort == "swarm" {
+            return ladder.contains(&effort).then_some(effort);
+        }
+        Self::clamped_effort_to_ladder(&effort, &ladder)
+    }
+
+    fn clamped_effort_to_ladder(requested: &str, ladder: &[String]) -> Option<String> {
+        let statics: Vec<&'static str> = ladder
+            .iter()
+            .filter_map(|entry| jcode_provider_core::canonical_reasoning_effort(entry))
+            .collect();
+        jcode_provider_core::reasoning::clamp_reasoning_effort_to_ladder(requested, &statics)
+            .map(str::to_owned)
     }
 
     /// Add the effort as `reasoning.effort` (Responses) or top-level
@@ -180,6 +200,29 @@ impl CopilotApiProvider {
         }
     }
 
+    /// New-session initial effort: unified `[provider].default_reasoning_effort`
+    /// outranks legacy `openai_reasoning_effort`. The stored value is clamped
+    /// into the model's advertised ladder at send/query time
+    /// (`effective_reasoning_effort`), so an unsupported unified value is
+    /// inert until the catalog loads and never fails construction.
+    fn configured_initial_effort() -> Option<String> {
+        let provider = &jcode_base::config::config().provider;
+        jcode_provider_core::reasoning::first_normalized_reasoning_effort(
+            [
+                provider.unified_default_reasoning_effort(),
+                provider.openai_reasoning_effort.as_deref(),
+            ],
+            |effort| {
+                let value = effort.trim().to_ascii_lowercase();
+                if value == "swarm" {
+                    Some(value)
+                } else {
+                    jcode_provider_core::canonical_reasoning_effort(&value).map(str::to_owned)
+                }
+            },
+        )
+    }
+
     pub fn new_with_token(github_token: String) -> Self {
         Self {
             client: jcode_provider_core::shared_http_client(),
@@ -196,7 +239,7 @@ impl CopilotApiProvider {
             init_done: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             premium_mode: Arc::new(std::sync::atomic::AtomicU8::new(Self::env_premium_mode())),
             user_turn_count: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-            reasoning_effort: Arc::new(RwLock::new(None)),
+            reasoning_effort: Arc::new(RwLock::new(Self::configured_initial_effort())),
             model_efforts: Arc::new(RwLock::new(Default::default())),
             created_at: std::time::Instant::now(),
         }

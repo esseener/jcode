@@ -811,11 +811,6 @@ impl OpenAIProvider {
             ));
         }
         let max_output_tokens = Self::load_max_output_tokens();
-        let reasoning_effort = jcode_base::config::config()
-            .provider
-            .openai_reasoning_effort
-            .as_deref()
-            .and_then(Self::normalize_reasoning_effort);
         let service_tier = Self::load_service_tier(
             jcode_base::config::config()
                 .provider
@@ -840,6 +835,19 @@ impl OpenAIProvider {
         let model_reasoning_efforts =
             jcode_base::provider::cached_openai_reasoning_efforts_for_scope(&catalog_scope)
                 .unwrap_or_default();
+        let provider_config = &jcode_base::config::config().provider;
+        let ladder_model = jcode_provider_core::model_id::canonical(&model);
+        let initial_ladder = jcode_provider_core::reasoning::openai_model_efforts(
+            &ladder_model,
+            model_reasoning_efforts
+                .get(&ladder_model)
+                .map(Vec::as_slice),
+        );
+        let reasoning_effort = Self::configured_initial_effort(
+            provider_config.unified_default_reasoning_effort(),
+            provider_config.openai_reasoning_effort.as_deref(),
+            &initial_ladder,
+        );
 
         let provider = Self {
             client: jcode_provider_core::shared_http_client(),
@@ -1106,6 +1114,38 @@ impl OpenAIProvider {
 
     fn should_prefer_websocket(model: &str) -> bool {
         !model.trim().is_empty()
+    }
+
+    /// New-session initial effort: unified `[provider].default_reasoning_effort`
+    /// outranks legacy `openai_reasoning_effort`. Each candidate is normalized
+    /// and clamped into the model's advertised ladder (`max`/`xhigh` alias,
+    /// otherwise nearest rung at or below); a candidate that cannot be
+    /// placed falls through to the next, and ultimately to `None` (the
+    /// built-in preferred effort in `effective_effort_for_model`). The
+    /// existing `revalidate_reasoning_effort` pass remains as a backstop.
+    fn configured_initial_effort(
+        unified: Option<&str>,
+        family: Option<&str>,
+        ladder: &[&'static str],
+    ) -> Option<String> {
+        for candidate in [unified, family] {
+            let Some(candidate) = candidate.map(str::trim).filter(|v| !v.is_empty()) else {
+                continue;
+            };
+            let Some(normalized) = Self::normalize_reasoning_effort(candidate) else {
+                continue;
+            };
+            if jcode_base::prompt::is_swarm_effort(&normalized) {
+                return Some(normalized);
+            }
+            if let Some(clamped) = jcode_provider_core::reasoning::clamp_reasoning_effort_to_ladder(
+                &normalized,
+                ladder,
+            ) {
+                return Some(clamped.to_string());
+            }
+        }
+        None
     }
 
     fn normalize_reasoning_effort(raw: &str) -> Option<String> {

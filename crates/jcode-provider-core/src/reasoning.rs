@@ -215,6 +215,28 @@ fn inferred_antigravity_efforts(model: &str) -> Vec<&'static str> {
         return vec!["low", "medium", "high", "xhigh", "swarm"];
     }
     let Some((base, effort)) = split_antigravity_model_effort(trimmed) else {
+        // No effort suffix: only known reasoning families expose a ladder
+        // (used when the live catalog has not loaded yet, e.g. a fresh
+        // `fork_for_new_session` provider). Unsupported models stay empty.
+        let base_lower = trimmed.to_ascii_lowercase();
+        if base_lower.starts_with("gpt-oss-") {
+            return Vec::new();
+        }
+        if base_lower == "gemini-3.1-pro" {
+            return vec!["low", "high", "swarm"];
+        }
+        if base_lower.ends_with("-tiered") {
+            return vec!["high", "xhigh", "swarm"];
+        }
+        if base_lower == "gemini-4-neon" || base_lower == "gemini-4-hydrogen" {
+            return vec!["low", "medium", "high", "xhigh", "swarm"];
+        }
+        let gemini4_family = base_lower.strip_prefix("gemini-4-").is_some_and(|rest| {
+            !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_alphabetic())
+        });
+        if gemini4_family || base_lower.starts_with("claude-") {
+            return vec!["low", "medium", "high", "swarm"];
+        }
         return Vec::new();
     };
     let base_lower = base.to_ascii_lowercase();
@@ -302,6 +324,95 @@ pub fn inferred_reasoning_efforts(
     Vec::new()
 }
 
+/// Pick the first candidate a provider's own normalizer accepts.
+///
+/// Candidates are tried in priority order (per-model config, unified
+/// `[provider].default_reasoning_effort`, legacy per-family key, built-in
+/// default). Blank candidates are skipped, and a candidate the normalizer
+/// rejects (unknown spelling, or a rung the family does not have such as
+/// `minimal` on DeepSeek) falls through to the next candidate instead of
+/// failing session creation.
+pub fn first_normalized_reasoning_effort<'a>(
+    candidates: impl IntoIterator<Item = Option<&'a str>>,
+    normalize: impl Fn(&str) -> Option<String>,
+) -> Option<String> {
+    for candidate in candidates {
+        let Some(candidate) = candidate.map(str::trim).filter(|v| !v.is_empty()) else {
+            continue;
+        };
+        if let Some(normalized) = normalize(candidate) {
+            return Some(normalized);
+        }
+    }
+    None
+}
+
+fn reasoning_effort_rank(value: &str) -> Option<usize> {
+    Some(match value {
+        "none" => 0,
+        "minimal" => 1,
+        "low" => 2,
+        "medium" => 3,
+        "high" => 4,
+        "xhigh" => 5,
+        "max" => 6,
+        "persistent" => 7,
+        _ => return None,
+    })
+}
+
+/// Clamp a requested effort into a model's advertised ladder.
+///
+/// Exact rungs win. The two cross-family aliases behind Wave 1 are honored:
+/// `max` on an `xhigh`-topped ladder (Gemini/OpenRouter unified) resolves to
+/// `xhigh`, and `xhigh` on a `max`-topped ladder (DeepSeek) resolves to
+/// `max`. Anything else resolves to the nearest supported rung at or below
+/// the requested rank; when the request sits below every rung (or is not a
+/// known effort at all) this returns `None` so callers keep their built-in
+/// default. `swarm` is a UI sentinel, not a rung, and only round-trips when
+/// the ladder advertises it. Never errors.
+pub fn clamp_reasoning_effort_to_ladder<'a>(
+    requested: &str,
+    ladder: &'a [&'static str],
+) -> Option<&'a str> {
+    let requested = requested.trim().to_ascii_lowercase();
+    if requested.is_empty() {
+        return None;
+    }
+    if requested == "swarm" {
+        return ladder.iter().copied().find(|e| *e == "swarm");
+    }
+    let canonical = canonical_reasoning_effort(&requested).or_else(|| {
+        if requested == "persistent" {
+            Some("persistent")
+        } else {
+            None
+        }
+    })?;
+    if let Some(exact) = ladder.iter().copied().find(|e| *e == canonical) {
+        return Some(exact);
+    }
+    let alias = match canonical {
+        "max" => "xhigh",
+        "xhigh" => "max",
+        _ => canonical,
+    };
+    if alias != canonical {
+        if let Some(aliased) = ladder.iter().copied().find(|e| *e == alias) {
+            return Some(aliased);
+        }
+    }
+    let requested_rank = reasoning_effort_rank(canonical)?;
+    ladder
+        .iter()
+        .copied()
+        .filter(|e| *e != "swarm")
+        .filter_map(|e| reasoning_effort_rank(e).map(|rank| (rank, e)))
+        .filter(|(rank, _)| *rank <= requested_rank)
+        .max_by_key(|(rank, _)| *rank)
+        .map(|(_, e)| e)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -357,6 +468,78 @@ mod tests {
             None
         );
         assert_eq!(default_reasoning_effort(None, None), None);
+    }
+
+    #[test]
+    fn clamp_honors_wave1_max_xhigh_aliases_both_directions() {
+        let gemini = inferred_reasoning_efforts(Some("antigravity"), Some("gemini-4-neon-low"));
+        assert_eq!(gemini, vec!["low", "medium", "high", "xhigh", "swarm"]);
+        assert_eq!(
+            clamp_reasoning_effort_to_ladder("max", &gemini),
+            Some("xhigh")
+        );
+        assert_eq!(
+            clamp_reasoning_effort_to_ladder("xhigh", DEEPSEEK_SELECTABLE_EFFORTS),
+            Some("max")
+        );
+        assert_eq!(
+            clamp_reasoning_effort_to_ladder("max", OPENROUTER_SELECTABLE_EFFORTS),
+            Some("xhigh")
+        );
+        assert_eq!(
+            clamp_reasoning_effort_to_ladder("max", DEEPSEEK_SELECTABLE_EFFORTS),
+            Some("max")
+        );
+    }
+
+    #[test]
+    fn clamp_falls_back_safely_without_erroring() {
+        assert_eq!(clamp_reasoning_effort_to_ladder("high", &[]), None);
+        assert_eq!(
+            clamp_reasoning_effort_to_ladder("bogus", OPENAI_SELECTABLE_EFFORTS),
+            None
+        );
+        assert_eq!(
+            clamp_reasoning_effort_to_ladder("  ", OPENAI_SELECTABLE_EFFORTS),
+            None
+        );
+        assert_eq!(
+            clamp_reasoning_effort_to_ladder("none", &["high", "swarm"]),
+            None,
+            "a request below every rung stays unset instead of being promoted"
+        );
+        assert_eq!(
+            clamp_reasoning_effort_to_ladder("swarm", OPENAI_SELECTABLE_EFFORTS),
+            Some("swarm")
+        );
+        assert_eq!(
+            clamp_reasoning_effort_to_ladder("swarm", DEEPSEEK_SELECTABLE_EFFORTS),
+            Some("swarm")
+        );
+        assert_eq!(
+            clamp_reasoning_effort_to_ladder("minimal", DEEPSEEK_SELECTABLE_EFFORTS),
+            Some("none"),
+            "unsupported rungs resolve to the nearest rung at or below"
+        );
+    }
+
+    #[test]
+    fn first_normalized_skips_blank_and_rejected_candidates() {
+        let pick = |candidates: [Option<&str>; 4]| {
+            first_normalized_reasoning_effort(candidates, |e| {
+                match e.to_ascii_lowercase().as_str() {
+                    "low" => Some("low".to_string()),
+                    "high" => Some("high".to_string()),
+                    _ => None,
+                }
+            })
+        };
+        assert_eq!(
+            pick([Some("  "), Some("bogus"), Some("HIGH"), Some("low")]).as_deref(),
+            Some("high"),
+            "first accepted candidate in priority order wins"
+        );
+        assert_eq!(pick([None, Some(""), Some("nope"), None]), None);
     }
 
     #[test]
@@ -458,6 +641,30 @@ mod tests {
             inferred_reasoning_efforts(Some("antigravity"), Some("gpt-oss-120b-medium")).is_empty()
         );
         assert!(inferred_reasoning_efforts(Some("antigravity"), Some("gemini-3-flash")).is_empty());
+        // No-suffix known reasoning families infer their ladder so a fresh
+        // provider with an empty catalog can still apply a unified default;
+        // unknown models stay empty.
+        assert_eq!(
+            inferred_reasoning_efforts(Some("antigravity"), Some("gemini-4-neon")),
+            vec!["low", "medium", "high", "xhigh", "swarm"]
+        );
+        assert_eq!(
+            inferred_reasoning_efforts(Some("antigravity"), Some("gemini-4-carbon")),
+            vec!["low", "medium", "high", "swarm"]
+        );
+        assert_eq!(
+            inferred_reasoning_efforts(Some("antigravity"), Some("gemini-4-helium")),
+            vec!["low", "medium", "high", "swarm"]
+        );
+        assert_eq!(
+            inferred_reasoning_efforts(Some("antigravity"), Some("gemini-3.1-pro")),
+            vec!["low", "high", "swarm"]
+        );
+        assert!(inferred_reasoning_efforts(Some("antigravity"), Some("future-2099")).is_empty());
+        assert!(
+            inferred_reasoning_efforts(Some("antigravity"), Some("gemini-4-carbon-disabled"))
+                .is_empty()
+        );
     }
 }
 

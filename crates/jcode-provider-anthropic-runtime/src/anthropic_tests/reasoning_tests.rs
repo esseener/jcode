@@ -42,6 +42,76 @@ fn test_anthropic_reasoning_effort_request_parts() {
 }
 
 #[test]
+fn unified_default_effort_outranks_legacy_anthropic_key_and_clamps() {
+    // Unified key wins over the legacy family key.
+    assert_eq!(
+        AnthropicProvider::configured_initial_effort(
+            Some("high"),
+            Some("low"),
+            "claude-sonnet-4-6",
+        )
+        .as_deref(),
+        Some("high")
+    );
+    // Blank unified values are skipped, falling back to the family key.
+    assert_eq!(
+        AnthropicProvider::configured_initial_effort(
+            Some("  "),
+            Some("medium"),
+            "claude-sonnet-4-6",
+        )
+        .as_deref(),
+        Some("medium")
+    );
+    // `max` on a model without a real max rung clamps to its strongest rung
+    // instead of erroring (Opus 4.5 has neither max nor xhigh effort).
+    assert_eq!(
+        AnthropicProvider::configured_initial_effort(Some("max"), Some("low"), "claude-opus-4-5",)
+            .as_deref(),
+        Some("high")
+    );
+    // Regression: unified `xhigh` on a max-only model maps to `max` via the
+    // shared ladder clamp, even though the explicit path still resolves
+    // `xhigh` to `high` (locked by
+    // `test_anthropic_max_alias_uses_strongest_real_effort`).
+    assert_eq!(
+        AnthropicProvider::configured_initial_effort(
+            Some("xhigh"),
+            None,
+            "claude-sonnet-4-6",
+        )
+        .as_deref(),
+        Some("max")
+    );
+    // Exact rungs still win on the unified path: unified `max` on a full-
+    // ladder model stays `max` (Opus 4.7 advertises both xhigh and max).
+    assert_eq!(
+        AnthropicProvider::configured_initial_effort(
+            Some("max"),
+            None,
+            "claude-opus-4-7",
+        )
+        .as_deref(),
+        Some("max")
+    );
+    // An unusable unified value falls through to the family key, then to
+    // the per-model built-in default (None stored = model default applies).
+    assert_eq!(
+        AnthropicProvider::configured_initial_effort(
+            Some("bogus"),
+            Some("medium"),
+            "claude-sonnet-4-6",
+        )
+        .as_deref(),
+        Some("medium")
+    );
+    assert_eq!(
+        AnthropicProvider::configured_initial_effort(None, None, "claude-sonnet-4-6"),
+        None
+    );
+}
+
+#[test]
 fn test_anthropic_preserves_swarm_sentinel_for_cycling() {
     // Storing the swarm effort must preserve the sentinel so the UI keeps
     // showing swarm mode, and the removed `swarm-deep` is rejected.

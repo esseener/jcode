@@ -74,7 +74,8 @@ pub use models::{
 pub use reasoning::{
     ANTIGRAVITY_EFFORT_SUFFIXES, DEEPSEEK_SELECTABLE_EFFORTS, OPENAI_SELECTABLE_EFFORTS,
     OPENROUTER_SELECTABLE_EFFORTS, anthropic_selectable_efforts, antigravity_efforts_from_catalog,
-    canonical_reasoning_effort, inferred_reasoning_efforts, split_antigravity_model_effort,
+    canonical_reasoning_effort, clamp_reasoning_effort_to_ladder,
+    first_normalized_reasoning_effort, inferred_reasoning_efforts, split_antigravity_model_effort,
 };
 pub use selection::{
     ActiveProvider, ProviderAvailability, auto_default_provider, cli_provider_arg_for_session_key,

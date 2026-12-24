@@ -98,6 +98,51 @@ pub(super) async fn test_persistent_ws_state() -> (PersistentWsState, tokio::tas
     )
 }
 
+#[test]
+fn unified_default_effort_outranks_legacy_openai_key_and_clamps() {
+    let full = jcode_provider_core::OPENAI_SELECTABLE_EFFORTS;
+    // Unified key wins over the legacy family key.
+    assert_eq!(
+        OpenAIProvider::configured_initial_effort(Some("high"), Some("low"), full).as_deref(),
+        Some("high")
+    );
+    // Legacy key still applies when the unified key is unset/blank.
+    assert_eq!(
+        OpenAIProvider::configured_initial_effort(Some("  "), Some("medium"), full).as_deref(),
+        Some("medium")
+    );
+    assert_eq!(
+        OpenAIProvider::configured_initial_effort(None, Some("low"), full).as_deref(),
+        Some("low")
+    );
+    // `xhigh` on a `max`-topped advertised ladder (and vice versa) clamps
+    // across the alias instead of being dropped by revalidation.
+    assert_eq!(
+        OpenAIProvider::configured_initial_effort(
+            Some("xhigh"),
+            None,
+            &["none", "low", "medium", "high", "max", "swarm"],
+        )
+        .as_deref(),
+        Some("max")
+    );
+    // GPT-5-pro only accepts `high`: an incompatible unified value clamps
+    // down instead of erroring, and total garbage falls back to unset
+    // (built-in default) rather than failing construction.
+    assert_eq!(
+        OpenAIProvider::configured_initial_effort(Some("max"), None, &["high", "swarm"]).as_deref(),
+        Some("high")
+    );
+    assert_eq!(
+        OpenAIProvider::configured_initial_effort(Some("bogus"), Some("nope"), full),
+        None
+    );
+    assert_eq!(
+        OpenAIProvider::configured_initial_effort(None, None, full),
+        None
+    );
+}
+
 async fn test_persistent_ws_state_with_ping_notify() -> (
     PersistentWsState,
     tokio::task::JoinHandle<()>,

@@ -936,6 +936,71 @@ impl Provider for StubExternalRuntime {
         Ok(())
     }
 
+    // The Antigravity stub mirrors the real runtime's suffix-encoded
+    // effort surface so fork/new-session tests can exercise it: effort is
+    // derived from the model id, the ladder from catalog siblings, and
+    // setting an effort rewrites the model id to the sibling variant.
+    fn reasoning_effort(&self) -> Option<String> {
+        if self.name != "antigravity" {
+            return None;
+        }
+        jcode_provider_core::split_antigravity_model_effort(&self.model())
+            .map(|(_, effort)| effort.to_string())
+    }
+
+    fn available_efforts(&self) -> Vec<&'static str> {
+        if self.name != "antigravity" {
+            return Vec::new();
+        }
+        let model = self.model();
+        let base = jcode_provider_core::split_antigravity_model_effort(&model)
+            .map(|(base, _)| base.to_string())
+            .unwrap_or(model);
+        let mut found = [false; 4];
+        for candidate in self.models {
+            if let Some((candidate_base, effort)) =
+                jcode_provider_core::split_antigravity_model_effort(candidate)
+                && candidate_base.eq_ignore_ascii_case(&base)
+                && let Some(pos) = jcode_provider_core::ANTIGRAVITY_EFFORT_SUFFIXES
+                    .iter()
+                    .position(|e| *e == effort)
+            {
+                found[pos] = true;
+            }
+        }
+        let mut efforts: Vec<&'static str> = jcode_provider_core::ANTIGRAVITY_EFFORT_SUFFIXES
+            .iter()
+            .copied()
+            .zip(found)
+            .filter_map(|(effort, present)| present.then_some(effort))
+            .collect();
+        if efforts.len() < 2 {
+            return Vec::new();
+        }
+        efforts.push("swarm");
+        efforts
+    }
+
+    fn set_reasoning_effort(&self, effort: &str) -> anyhow::Result<()> {
+        if self.name != "antigravity" {
+            anyhow::bail!("This provider does not support reasoning effort")
+        }
+        let model = self.model();
+        let base = jcode_provider_core::split_antigravity_model_effort(&model)
+            .map(|(base, _)| base.to_string())
+            .unwrap_or(model);
+        let target = format!("{}-{}", base, effort.trim().to_ascii_lowercase());
+        if !self.models.contains(&target.as_str()) {
+            anyhow::bail!(
+                "Unsupported Antigravity reasoning effort '{}'; expected {}",
+                effort,
+                self.available_efforts().join("|")
+            );
+        }
+        *self.model.write().unwrap() = target;
+        Ok(())
+    }
+
     fn oauth_account_label(&self) -> Option<String> {
         self.oauth_account.read().unwrap().clone()
     }
@@ -1197,6 +1262,51 @@ fn new_session_fork_reloads_changed_config_provider_and_model() {
             let preserved = template.fork();
             assert_eq!(preserved.name(), "Claude");
             assert_eq!(preserved.model(), "claude-fable-5");
+        });
+    });
+}
+
+#[test]
+fn new_session_fork_never_overwrites_explicit_antigravity_suffix_with_unified_default() {
+    with_clean_provider_test_env(|| {
+        let runtime = enter_test_runtime();
+        runtime.block_on(async {
+            // The harness pins `JCODE_ANTIGRAVITY_CLI` to a missing path so
+            // the Antigravity slot stays empty; restore PATH discovery. On
+            // machines without the official CLI there is no Antigravity
+            // runtime to exercise, so skip instead of failing.
+            crate::env::remove_var("JCODE_ANTIGRAVITY_CLI");
+            if !crate::auth::antigravity::official_cli_available() {
+                return;
+            }
+            crate::config::Config::set_default_model(
+                Some("gemini-4-neon-low"),
+                Some("antigravity"),
+            )
+            .expect("save explicit-suffix Antigravity default");
+            // Add the unified default next to the persisted default model.
+            let config_path =
+                crate::config::Config::path().expect("config path inside test JCODE_HOME");
+            let mut text = std::fs::read_to_string(&config_path).expect("read written config");
+            if let Some(idx) = text.find("[provider]") {
+                let insert_at = idx + "[provider]".len();
+                text.insert_str(insert_at, "\ndefault_reasoning_effort = \"high\"");
+            } else {
+                text.push_str("\n[provider]\ndefault_reasoning_effort = \"high\"\n");
+            }
+            std::fs::write(&config_path, text).expect("write unified default into config");
+            crate::config::invalidate_config_cache();
+
+            let template = MultiProvider::new_fast();
+            assert_eq!(template.name(), "Antigravity");
+            assert_eq!(template.model(), "gemini-4-neon-low");
+
+            // New-session fork: the explicit `-low` suffix is a deliberate
+            // per-model choice and must survive the unified `high`.
+            let fresh = template.fork_for_new_session();
+            assert_eq!(fresh.name(), "Antigravity");
+            assert_eq!(fresh.model(), "gemini-4-neon-low");
+            assert_eq!(fresh.reasoning_effort().as_deref(), Some("low"));
         });
     });
 }

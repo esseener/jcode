@@ -549,6 +549,10 @@ tool_profile = "full"
 # OpenAI defaults to persistent where supported, otherwise low when available.
 # Override with none|minimal|low|medium|high|xhigh|max|persistent.
 # openai_reasoning_effort = "low"
+# Unified default for NEW sessions on every provider (model-level
+# reasoning_effort still wins; resumed sessions keep their saved effort).
+# Outranks the per-family keys below; unsupported rungs are clamped safely.
+# default_reasoning_effort = "low"
 # Anthropic reasoning effort for Claude reasoning models (none|low|medium|high|xhigh|max)
 # xhigh needs Opus 4.7/4.8 or Fable 5; max needs an output_config effort model (Opus/Sonnet 4.6+).
 # Defaults to low when unset.

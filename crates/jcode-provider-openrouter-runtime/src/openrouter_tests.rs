@@ -1526,12 +1526,18 @@ fn direct_zai_profile_exposes_openai_reasoning_effort_ladder() {
 fn direct_zai_profile_applies_configured_effort_on_construction_and_model_switch() {
     let configured = jcode_base::config::config()
         .provider
-        .openai_reasoning_effort
-        .as_deref()
-        .or(Some("low"))
-        .and_then(OpenRouterProvider::normalize_openai_reasoning_effort);
+        .unified_default_reasoning_effort()
+        .map(ToOwned::to_owned)
+        .or_else(|| {
+            jcode_base::config::config()
+                .provider
+                .openai_reasoning_effort
+                .clone()
+        })
+        .or(Some("low".to_string()))
+        .and_then(|e| OpenRouterProvider::normalize_openai_reasoning_effort(&e));
     assert_eq!(
-        OpenRouterProvider::initial_reasoning_effort(None, Some("zai")),
+        OpenRouterProvider::initial_reasoning_effort(None, Some("zai"), false),
         configured
     );
 
@@ -3468,6 +3474,143 @@ fn named_profile_model_reasoning_overrides_capability_and_default_effort() {
 
     provider.set_model("reasoning-mini").unwrap();
     assert_eq!(provider.reasoning_effort(), Some("low".to_string()));
+}
+
+/// Unified `[provider].default_reasoning_effort` applies to brand-new
+/// sessions across the magpie/OpenRouter paths: a DeepSeek-family named
+/// profile clamps `xhigh` to `max` and outranks the legacy OpenAI key, a
+/// per-model `reasoning_effort` still outranks the unified key, and real
+/// OpenRouter unified reasoning accepts the unified key (`max` -> `xhigh`).
+#[test]
+fn unified_default_effort_applies_at_named_and_unified_construction() {
+    let _lock = ENV_LOCK.lock();
+    let _namespace = EnvVarGuard::remove("JCODE_OPENROUTER_CACHE_NAMESPACE");
+    let temp = TempDir::new().expect("create temp home");
+    let jcode_home = temp.path().join("jcode-home");
+    let _jcode_home = EnvVarGuard::set("JCODE_HOME", &jcode_home);
+    let _home = EnvVarGuard::set("HOME", temp.path());
+    let _appdata = EnvVarGuard::set("APPDATA", temp.path().join("AppData").join("Roaming"));
+    std::fs::create_dir_all(&jcode_home).expect("create test config dir");
+    std::fs::write(
+        jcode_home.join("config.toml"),
+        "[provider]\ndefault_reasoning_effort = \"xhigh\"\nopenai_reasoning_effort = \"low\"\n",
+    )
+    .expect("write test config");
+    jcode_base::config::invalidate_config_cache();
+
+    let named = jcode_base::config::NamedProviderConfig {
+        base_url: "https://compat.example.test/v1".to_string(),
+        api_key: Some("test".to_string()),
+        default_model: Some("deepseek-v4".to_string()),
+        supports_reasoning_effort: Some(true),
+        ..Default::default()
+    };
+    let provider = OpenRouterProvider::new_named_openai_compatible("unified-deepseek", &named)
+        .expect("named provider");
+    assert_eq!(
+        provider.reasoning_effort().as_deref(),
+        Some("max"),
+        "unified xhigh must clamp to the DeepSeek top rung and outrank legacy low"
+    );
+
+    let named_with_model = jcode_base::config::NamedProviderConfig {
+        models: vec![jcode_base::config::NamedProviderModelConfig {
+            id: "deepseek-v4".to_string(),
+            reasoning: Some(true),
+            reasoning_effort: Some("medium".to_string()),
+            ..Default::default()
+        }],
+        ..named.clone()
+    };
+    let provider = OpenRouterProvider::new_named_openai_compatible(
+        "unified-deepseek-model",
+        &named_with_model,
+    )
+    .expect("named provider with model effort");
+    assert_eq!(
+        provider.reasoning_effort().as_deref(),
+        Some("medium"),
+        "per-model reasoning_effort outranks the unified default"
+    );
+
+    assert_eq!(
+        OpenRouterProvider::initial_reasoning_effort(None, Some("openrouter"), true).as_deref(),
+        Some("xhigh"),
+        "real OpenRouter unified reasoning honors the unified key"
+    );
+
+    // Hot reload: rewriting the unified key and invalidating the cache makes
+    // the next construction (what `fork_for_new_session` does via
+    // `MultiProvider::new_fast`) pick the new value with no restart, while
+    // the previously constructed provider keeps its effort untouched (the
+    // resume/fork path never re-reads the unified default).
+    let before_reload = provider.reasoning_effort();
+    std::fs::write(
+        jcode_home.join("config.toml"),
+        "[provider]\ndefault_reasoning_effort = \"low\"\nopenai_reasoning_effort = \"medium\"\n",
+    )
+    .expect("rewrite test config");
+    jcode_base::config::invalidate_config_cache();
+    let reloaded = OpenRouterProvider::new_named_openai_compatible("unified-deepseek", &named)
+        .expect("named provider after config edit");
+    assert_eq!(
+        reloaded.reasoning_effort().as_deref(),
+        Some("low"),
+        "reconstructed provider must hot-read the edited unified default"
+    );
+    assert_eq!(
+        provider.reasoning_effort(),
+        before_reload,
+        "existing provider instance must not be mutated by the config edit"
+    );
+
+    jcode_base::config::invalidate_config_cache();
+}
+
+/// Regression: `new_openrouter_api_key_runtime()` previously hardcoded
+/// `reasoning_effort: None`, so the unified
+/// `[provider].default_reasoning_effort` never applied on the plain
+/// OpenRouter API-key path. It must initialize exactly like the other
+/// constructors (`initial_reasoning_effort` with unified OpenRouter
+/// semantics: `max` aliases to `xhigh`).
+#[test]
+fn unified_default_applies_in_new_openrouter_api_key_runtime() {
+    let _lock = ENV_LOCK.lock();
+    let temp = TempDir::new().expect("create temp home");
+    let jcode_home = temp.path().join("jcode-home");
+    let _jcode_home = EnvVarGuard::set("JCODE_HOME", &jcode_home);
+    let _home = EnvVarGuard::set("HOME", temp.path());
+    let _appdata =
+        EnvVarGuard::set("APPDATA", temp.path().join("AppData").join("Roaming"));
+    let _api_key = EnvVarGuard::set("OPENROUTER_API_KEY", "test-openrouter-key");
+    std::fs::create_dir_all(&jcode_home).expect("create test config dir");
+    std::fs::write(
+        jcode_home.join("config.toml"),
+        "[provider]\ndefault_reasoning_effort = \"max\"\n",
+    )
+    .expect("write test config");
+    jcode_base::config::invalidate_config_cache();
+
+    let provider = OpenRouterProvider::new_openrouter_api_key_runtime()
+        .expect("openrouter api-key runtime");
+    assert_eq!(
+        provider.reasoning_effort().as_deref(),
+        Some("xhigh"),
+        "unified max must alias to xhigh on the api-key runtime, not stay None"
+    );
+
+    // And a different unified value hot-reads on reconstruction.
+    std::fs::write(
+        jcode_home.join("config.toml"),
+        "[provider]\ndefault_reasoning_effort = \"low\"\n",
+    )
+    .expect("rewrite test config");
+    jcode_base::config::invalidate_config_cache();
+    let provider = OpenRouterProvider::new_openrouter_api_key_runtime()
+        .expect("openrouter api-key runtime after config edit");
+    assert_eq!(provider.reasoning_effort().as_deref(), Some("low"));
+
+    jcode_base::config::invalidate_config_cache();
 }
 
 /// Regression: when the shared interactive server boots an `OpenRouterProvider`

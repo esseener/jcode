@@ -954,6 +954,42 @@ fn reasoning_effort_validated_against_catalog_and_sent_per_api() {
 }
 
 #[test]
+fn unified_default_max_and_xhigh_clamp_to_high_on_gpt_6_1_sol_catalog() {
+    // Regression: a configured unified default (`max`/`xhigh`) stored at
+    // construction must not vanish on a catalog model that only advertises
+    // `low|medium|high`; it clamps to `high` instead of returning None.
+    // The explicit `set_reasoning_effort` path stays strict (see
+    // `reasoning_effort_validated_against_catalog_and_sent_per_api`).
+    let provider = make_test_provider(vec![]);
+    provider.model_efforts.write().unwrap().insert(
+        "gpt-6.1-sol".to_string(),
+        vec!["low".into(), "medium".into(), "high".into()],
+    );
+    provider.set_model("gpt-6.1-sol").unwrap();
+    for stored in ["max", "xhigh"] {
+        *provider.reasoning_effort.write().unwrap() = Some(stored.to_string());
+        assert_eq!(
+            provider.effective_reasoning_effort("gpt-6.1-sol").as_deref(),
+            Some("high"),
+            "stored unified {stored} must clamp to high"
+        );
+        assert_eq!(provider.reasoning_effort().as_deref(), Some("high"));
+        let mut body = json!({});
+        provider.add_reasoning_effort_parameter(&mut body, "gpt-6.1-sol", false);
+        assert_eq!(body, json!({"reasoning_effort": "high"}));
+        let mut responses = json!({});
+        provider.add_reasoning_effort_parameter(&mut responses, "gpt-6.1-sol", true);
+        assert_eq!(responses, json!({"reasoning": {"effort": "high"}}));
+    }
+    // Explicit selection of an unsupported rung is still rejected.
+    assert!(provider.set_reasoning_effort("max").is_err());
+    assert!(provider.set_reasoning_effort("xhigh").is_err());
+    // A model with no catalog ladder still resolves to None.
+    *provider.reasoning_effort.write().unwrap() = Some("max".to_string());
+    assert_eq!(provider.effective_reasoning_effort("gpt-4o"), None);
+}
+
+#[test]
 fn sonnet5_effort_fallback_without_catalog() {
     let provider = make_test_provider(vec![]);
     provider.set_model("claude-sonnet-5").unwrap();
